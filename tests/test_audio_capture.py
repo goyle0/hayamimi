@@ -520,3 +520,36 @@ def test_mix_microphone_failure_is_fatal_and_stops_speaker(monkeypatch, fake_mix
     with pytest.raises(ValueError, match="microphone lost"):
         next(rt.mix_chunks())
     assert speaker_stopped.wait(1.0)
+
+
+@pytest.mark.parametrize("input_arg, wav_path, platform, expected", [
+    (None, None, "win32", "mix"),
+    (None, "a.wav", "win32", "wav"),
+    (None, None, "linux", "mic"),
+    (None, None, "darwin", "mic"),
+    ("mic", None, "win32", "mic"),
+    ("speaker", None, "win32", "speaker"),
+    ("ws", None, "win32", "ws"),
+    ("mix", None, "linux", "mix"),
+    ("wav", "a.wav", "win32", "wav"),
+])
+def test_default_input_mode(input_arg, wav_path, platform, expected):
+    assert rt._default_input_mode(input_arg, wav_path, platform) == expected
+
+
+def test_default_mix_hint_passes_chunks_through(capsys):
+    assert list(rt._with_default_mix_hint(iter([1, 2]))) == [1, 2]
+    assert capsys.readouterr().err == ""
+
+
+def test_default_mix_hint_points_to_speaker_on_mic_failure(capsys):
+    def broken_mix():
+        yield 1
+        raise RuntimeError("couldn't open microphone")
+
+    hinted = rt._with_default_mix_hint(broken_mix())
+    assert next(hinted) == 1
+    with pytest.raises(RuntimeError, match="couldn't open microphone"):
+        next(hinted)
+    err = capsys.readouterr().err
+    assert err.count("--input speaker") == 1

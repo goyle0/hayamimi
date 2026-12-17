@@ -4,7 +4,7 @@ PC で動いている早耳（`realtime_transcribe.py --serve`）の字幕を、
 
 - 音声は扱いません。早耳が PC の中で作った字幕の文字を、`http://127.0.0.1:8833/events` から受け取って表示するだけです。
 - 外部への通信はありません（フォントも PC に入っているものを使います）。
-- 早耳が拾う音は今までどおりです。`--input speaker` なら、Zoom アプリや Slack ハドルなど、PC から出る相手の声が字幕になります。
+- 早耳が拾う音は、早耳の起動の指定で決まります。Windows で `--input` を付けなければ、自分の声（マイク）と、Zoom アプリや Slack ハドルなど PC から出る相手の声の両方が字幕になります。相手の声だけにしたいときは `--input speaker` を付けます。
 
 ## 入れ方
 
@@ -15,7 +15,7 @@ PC で動いている早耳（`realtime_transcribe.py --serve`）の字幕を、
 
 ## 使い方
 
-1. 早耳を `--serve` 付きで起動する（例：`python scripts\realtime_transcribe.py --mode single --lang ja --input speaker --serve`）
+1. 早耳を `--serve` 付きで起動する（例：`python scripts\realtime_transcribe.py --mode single --lang ja --serve`）
 2. ツールバーの「早耳字幕」のアイコンを押すと、右側に字幕のパネルが開く
 
 | 画面 | 内容 |

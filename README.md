@@ -44,7 +44,7 @@ models -- including the languages where hayamimi loses -- is in
 | Structured events + runtime config | every stage of the pipeline (finals, translations, model loads, warnings, session summaries...) publishes to an `EventHub` an embedding app can listen to directly; `--serve` additionally exposes `GET`/`POST /config` and `POST /reset` for changing language/translation/VAD settings and resetting a session without restarting the process -- see "Embedding: runtime control and structured events" below |
 | OBS overlay + dashboard | `--serve` starts a local HTTP server with a browser-source overlay and a live dashboard |
 | Network audio input | `--input ws` accepts mic audio over a WebSocket (phone, ESP32/stackchan) and feeds it through the same pipeline, including `--serve`'s dashboard/overlay |
-| Speaker loopback input | `--input speaker` transcribes whatever is playing on the PC's audio output (WASAPI loopback, Windows only, no Stereo Mix setup needed); `--input mix` sums it with the mic into one stream (e.g. meeting transcription) |
+| Speaker loopback input | `--input speaker` transcribes whatever is playing on the PC's audio output (WASAPI loopback, Windows only, no Stereo Mix setup needed); `--input mix` sums it with the mic into one stream (e.g. meeting transcription); on Windows, `mix` is the default when no `--input` is given |
 | English tier v2 (opt-in) | `--en-tier v2` swaps the default multilingual Parakeet v3 for an en-only Parakeet TDT v2 (needs `download_models.py --en-parakeet-v2`, +~660MB resident); measured FLEURS en WER 10.0% -> 6.6% (`docs/eval/en_candidates.md`) |
 | 4-class ja punctuation (opt-in) | `--punct-model 4class` swaps the default BERT restorer for a single model predicting 、/。/？/！ directly (adds real ？/！ support the default model lacks); int8 ~37MB, ~4.6ms/line on FLEURS ja, but trained on dense web text -- underperforms the default on sparse-punctuation domains like TV captions (`docs/eval/punct_retrain.md`, see Limitations). Needs `download_models.py --punct-4class` |
 | Memory-bounded | LRU model eviction keeps resident models under a configurable cap (default: <2GB total) |
@@ -107,6 +107,10 @@ together):
 .venv\Scripts\python scripts\realtime_transcribe.py --input speaker
 .venv\Scripts\python scripts\realtime_transcribe.py --input mix
 ```
+
+On Windows, `mix` is also what you get with no `--input` at all (and no
+`--wav`); pass `--input speaker` to caption only the PC audio, or
+`--input mic` for the microphone alone.
 
 This uses WASAPI loopback via the `soundcard` package, which taps the
 render endpoint directly -- unlike the classic "Stereo Mix" recording
@@ -205,7 +209,7 @@ All flags are on `scripts/realtime_transcribe.py`:
 |---|---|---|
 | `--wav PATH` | mic input | simulate streaming from a 16kHz mono WAV file instead of the microphone |
 | `--no-realtime` | off | with `--wav`, don't sleep between chunks (fast batch processing) |
-| `--input {mic,wav,ws,speaker,mix}` | mic, or wav if `--wav` is given | audio source; `ws` accepts audio over the network (see below); `speaker` transcribes the PC's audio output (WASAPI loopback, Windows only); `mix` sums mic + speaker into one stream |
+| `--input {mic,wav,ws,speaker,mix}` | mix on Windows (mic + speaker), mic elsewhere; wav if `--wav` | audio source; `ws` accepts audio over the network (see below); `speaker` transcribes the PC's audio output (WASAPI loopback, Windows only); `mix` sums mic + speaker into one stream |
 | `--mic-device NAME` | system default input | substring match for the input device `--input mic`/`mix` captures from; see `--list-audio-devices` |
 | `--speaker-device NAME` | system default output | substring match for the output device `--input speaker`/`mix` loops back from; see `--list-audio-devices` |
 | `--list-audio-devices` | off | print available audio devices and exit |

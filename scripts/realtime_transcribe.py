@@ -2159,6 +2159,26 @@ def reset_live_session(asr: "RoutedASR | None", refiner: "Refiner | None",
         hub.publish({"type": "session_reset"})
 
 
+def _default_input_mode(input_arg, wav_path, platform):
+    """Explicit --input wins; else wav if --wav; else mix on Windows, mic elsewhere."""
+    if input_arg:
+        return input_arg
+    if wav_path:
+        return "wav"
+    return "mix" if platform == "win32" else "mic"
+
+
+def _with_default_mix_hint(chunks):
+    """Re-raise a mix_chunks() failure (always the mic side) with a one-line
+    hint, for when mix was picked by default rather than asked for."""
+    try:
+        yield from chunks
+    except Exception:
+        print("[mix] the default input (mic + speaker) needs a working microphone "
+              "-- to caption only the PC audio, pass --input speaker", file=sys.stderr)
+        raise
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
@@ -2316,7 +2336,8 @@ def main():
                          "-- other targets print an 'unvalidated' note to stderr, see "
                          "docs/design/translate_m2m.md")
     ap.add_argument("--input", choices=["mic", "wav", "ws", "speaker", "mix"], default=None,
-                    help="audio source; default is mic, or wav if --wav is given. "
+                    help="audio source; default is mix (mic + speaker) on Windows, mic "
+                         "elsewhere, or wav if --wav is given. "
                          "'speaker' transcribes whatever is playing on the PC's audio "
                          "output (WASAPI loopback, Windows only -- no Stereo Mix setup "
                          "needed); 'mix' transcribes mic + speaker summed into one "
@@ -2538,7 +2559,7 @@ def main():
             refiner._task_queue.join()
             refiner.run_global_recluster()
 
-    input_mode = args.input or ("wav" if args.wav else "mic")
+    input_mode = _default_input_mode(args.input, args.wav, sys.platform)
     # The CLI itself still relies on KeyboardInterrupt (unchanged behavior);
     # stop_event exists for an app embedding this module in a thread it
     # doesn't control via SIGINT -- it can call stop_event.set() from
@@ -2574,8 +2595,11 @@ def main():
                        translator_worker, speaker_labeler, stop_event=stop_event,
                        control=control)
         elif input_mode == "mix":
-            run_stream(mix_chunks(stop_event=stop_event, mic_device_name=args.mic_device,
-                                  speaker_device_name=args.speaker_device),
+            mixed = mix_chunks(stop_event=stop_event, mic_device_name=args.mic_device,
+                               speaker_device_name=args.speaker_device)
+            if args.input is None:
+                mixed = _with_default_mix_hint(mixed)
+            run_stream(mixed,
                        live_vad, SAMPLE_RATE, asr, stats, printer, refiner, history,
                        translator_worker, speaker_labeler, stop_event=stop_event,
                        control=control)

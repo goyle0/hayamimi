@@ -39,7 +39,7 @@ Whisper系・クラウドSTT API・他のローカルモデルとの比較（hay
 | 構造化イベント + 実行時設定 | パイプラインの各段階（確定文、翻訳、モデル読み込み、警告、セッション集計...）が`EventHub`に発行され、組み込み先アプリはこれを直接listenできる。`--serve`時はさらに`GET`/`POST /config`と`POST /reset`が使え、プロセスを再起動せずに言語・翻訳・VAD設定の変更やセッションのリセットができる（詳細は後述の「組み込み: 実行時制御と構造化イベント」参照） |
 | OBSオーバーレイ+ダッシュボード | `--serve`でローカルHTTPサーバーを起動、ブラウザソースオーバーレイとライブダッシュボードを提供 |
 | ネットワーク音声入力 | `--input ws`でWebSocket経由のマイク音声（スマホ、ESP32/スタックチャン等）を受け付け、`--serve`のダッシュボード/オーバーレイにもそのまま流れる |
-| スピーカーループバック入力 | `--input speaker`でPC内部のスピーカー（システム音声出力）をWASAPIループバックで文字起こし（Windows専用、Stereo Mixの有効化は不要）。`--input mix`はマイクとスピーカー音声を合成した1本のストリームとして文字起こし（会議の文字起こしなどに） |
+| スピーカーループバック入力 | `--input speaker`でPC内部のスピーカー（システム音声出力）をWASAPIループバックで文字起こし（Windows専用、Stereo Mixの有効化は不要）。`--input mix`はマイクとスピーカー音声を合成した1本のストリームとして文字起こし（会議の文字起こしなどに）。Windowsでは`--input`を付けなければ`mix`が既定 |
 | 英語v2ティア（オプトイン） | `--en-tier v2`で既定の多言語Parakeet v3から英語専用のParakeet TDT v2に切り替え（`download_models.py --en-parakeet-v2`が必要、常駐+約660MB）。FLEURS enでWER 10.0%→6.6%を実測（`docs/eval/en_candidates.md`） |
 | 4クラス日本語句読点（オプトイン） | `--punct-model 4class`で既定のBERT復元器から、、/。/？/！を直接予測する単一モデルに切り替え（既定モデルにない？/！への本格対応）。int8で約37MB、FLEURS jaで約4.6ms/行だが、密なWebテキストで学習しているためTV字幕のような疎な句読点領域では既定モデルに劣る（`docs/eval/punct_retrain.md`、既知の制限参照）。`download_models.py --punct-4class`が必要 |
 | メモリ上限管理 | LRUモデル退避で常駐モデルを上限内（既定<2GB）に制御 |
@@ -98,6 +98,10 @@ localhostからしかアクセスできません。LAN上の他端末を受け�
 .venv\Scripts\python scripts\realtime_transcribe.py --input speaker
 .venv\Scripts\python scripts\realtime_transcribe.py --input mix
 ```
+
+Windowsでは、`--input`も`--wav`も付けなければ`mix`になります。PC音声だけを
+文字起こししたいときは`--input speaker`、マイクだけなら`--input mic`を
+付けてください。
 
 `soundcard`パッケージ経由のWASAPIループバックを使っており、レンダー
 エンドポイントを直接タップするため、従来の「ステレオミキサー」のように
@@ -194,7 +198,7 @@ python -m venv .venv
 |---|---|---|
 | `--wav PATH` | マイク入力 | マイクの代わりに16kHzモノラルWAVファイルからのストリーミングをシミュレート |
 | `--no-realtime` | オフ | `--wav`使用時、チャンク間でスリープしない（高速バッチ処理） |
-| `--input {mic,wav,ws,speaker,mix}` | mic、`--wav`指定時はwav | 音声入力元。`ws`はネットワーク経由で音声を受け付ける（上記参照）。`speaker`はPC内部のスピーカー（システム音声出力）をWASAPIループバックで文字起こし（Windows専用）。`mix`はマイク+スピーカーを合成した1本のストリームを文字起こし |
+| `--input {mic,wav,ws,speaker,mix}` | Windowsはmix（マイク+スピーカー）、それ以外はmic、`--wav`指定時はwav | 音声入力元。`ws`はネットワーク経由で音声を受け付ける（上記参照）。`speaker`はPC内部のスピーカー（システム音声出力）をWASAPIループバックで文字起こし（Windows専用）。`mix`はマイク+スピーカーを合成した1本のストリームを文字起こし |
 | `--mic-device NAME` | システムの既定入力デバイス | `--input mic`/`mix`が録音するデバイス名の部分一致指定。`--list-audio-devices`参照 |
 | `--speaker-device NAME` | システムの既定出力デバイス | `--input speaker`/`mix`がループバックするデバイス名の部分一致指定。`--list-audio-devices`参照 |
 | `--list-audio-devices` | オフ | 利用可能な音声デバイス一覧を表示して終了 |
