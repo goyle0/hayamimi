@@ -345,6 +345,66 @@ MIX_QUEUE_MAXLEN = 64  # ~2.0s, bounded symmetrically for both hardware clocks
 CAPTURE_CHUNK_NS = int(WINDOW_SIZE / SAMPLE_RATE * 1_000_000_000)
 MIX_SYNC_TOLERANCE_NS = int(1.5 * CAPTURE_CHUNK_NS)
 
+# --input mix source labels: the mic carries the user's own voice; the
+# speaker loopback carries everyone else (and never the user's voice).
+SELF_LABEL = "自分"
+OTHER_LABEL = "相手"
+# Loopback is a digital copy, so true silence is ~0; -46 dBFS still catches a
+# quiet call partner while ignoring dither/notification-level noise.
+SOURCE_SPK_ACTIVE_RMS = 0.005
+# A VAD segment includes pauses and trailing silence, so the partner's speech
+# covers only part of it; 20% of active loopback chunks already means "PC talked".
+SOURCE_OTHER_MIN_FRACTION = 0.2
+SOURCE_HISTORY_S = 300.0   # keep ~5 min of per-chunk levels (refine lags a little)
+SOURCE_FALLBACK_S = 3.0    # no segment position -> judge the last few seconds
+
+
+class SourceActivity:
+    """Per-chunk mic/speaker loudness on the stream's sample timeline.
+
+    mix_chunks() records one entry per yielded mixed chunk (its stream
+    position and the mic/loopback RMS before summing); drain_segments()
+    then asks label(seg_start, seg_end) which source a finalized utterance
+    came from. Loopback activity decides: the user's own voice never reaches
+    the loopback, so any utterance during which the PC was audibly playing is
+    the other side's, even if the mic also picked it up from the speakers.
+    """
+
+    def __init__(self, sample_rate: int = SAMPLE_RATE, history_s: float = SOURCE_HISTORY_S):
+        self.sample_rate = sample_rate
+        maxlen = max(1, int(history_s * sample_rate / WINDOW_SIZE))
+        self._chunks: "deque[tuple[int, int, float, float]]" = deque(maxlen=maxlen)
+        self._pos = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _rms(samples) -> float:
+        if samples is None or len(samples) == 0:
+            return 0.0
+        a = np.asarray(samples, dtype=np.float32)
+        return float(np.sqrt(np.mean(a * a)))
+
+    def record(self, mic_samples, spk_samples=None) -> None:
+        """Append the next chunk (positions advance by len(mic_samples))."""
+        n = len(mic_samples)
+        mic_rms = self._rms(mic_samples)
+        spk_rms = self._rms(spk_samples)
+        with self._lock:
+            self._chunks.append((self._pos, self._pos + n, mic_rms, spk_rms))
+            self._pos += n
+
+    def label(self, start: "int | None" = None, end: "int | None" = None) -> str:
+        """SELF_LABEL / OTHER_LABEL for [start, end), "" if nothing recorded there."""
+        with self._lock:
+            if start is None or end is None or end <= start:
+                end = self._pos
+                start = end - int(SOURCE_FALLBACK_S * self.sample_rate)
+            levels = [spk for s, e, _, spk in self._chunks if s < end and e > start]
+        if not levels:
+            return ""
+        active = sum(1 for spk in levels if spk >= SOURCE_SPK_ACTIVE_RMS)
+        return OTHER_LABEL if active / len(levels) >= SOURCE_OTHER_MIN_FRACTION else SELF_LABEL
+
 
 class _CapturedChunk(NamedTuple):
     """A frame plus the monotonic time at which capture completed."""
@@ -710,8 +770,13 @@ def _wait_for_aligned_speaker(spk_q, pending, spk_done,
 
 def mix_chunks(stop_event: "threading.Event | None" = None,
                mic_device_name: "str | None" = None,
-               speaker_device_name: "str | None" = None):
+               speaker_device_name: "str | None" = None,
+               activity: "SourceActivity | None" = None):
     """Yield mic audio summed with speaker-loopback audio, one mono stream.
+
+    If `activity` is given, each yielded chunk's mic/loopback levels are
+    recorded there first (same order and length as the yielded stream), so
+    finals can be labeled SELF_LABEL / OTHER_LABEL afterwards.
 
     Runs mic_chunks() and speaker_chunks() concurrently on background
     threads (each paced by its own hardware clock, ~32ms/chunk) and adds
@@ -834,8 +899,12 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
             if (spk_packet is not None and
                     len(spk_packet.samples) == len(mic_chunk)):
                 mixed = np.clip(mic_chunk + spk_packet.samples, -1.0, 1.0)
+                spk_samples = spk_packet.samples
             else:
                 mixed = mic_chunk
+                spk_samples = None
+            if activity is not None:
+                activity.record(mic_chunk, spk_samples)
             yield mixed
     finally:
         capture_stop.set()
@@ -998,7 +1067,8 @@ def drain_segments(vad, sample_rate: int, asr: RoutedASR, stats: SessionStats,
                    printer: PartialPrinter, history: AudioHistory | None = None,
                    known_lang: str | None = None, refiner: "Refiner | None" = None,
                    translator_worker: "TranslationWorker | None" = None,
-                   speaker_labeler=None) -> int:
+                   speaker_labeler=None,
+                   source_activity: "SourceActivity | None" = None) -> int:
     drained = 0
     while not vad.empty():
         segment = vad.front
@@ -1034,6 +1104,12 @@ def drain_segments(vad, sample_rate: int, asr: RoutedASR, stats: SessionStats,
         if speaker_labeler is not None:
             canonical_speaker = speaker_labeler.label(samples, sample_rate, source="fast")
             display_speaker = speaker_labeler.display_label(canonical_speaker)
+        elif source_activity is not None:
+            # --input mix without --speakers: label by which device was
+            # active (mic only = SELF_LABEL, loopback audible = OTHER_LABEL).
+            # --speakers keeps its S{n} labels unchanged.
+            canonical_speaker = source_activity.label(seg_start, seg_end)
+            display_speaker = canonical_speaker
         speaker_tag = f"{display_speaker}|" if display_speaker else ""
 
         stats.segments += 1
@@ -1514,7 +1590,15 @@ class Refiner:
                 if self.stats is not None:
                     self.stats.refine_lang_boundary_flushes += 1
                 self.maybe_refine(seg_start, force=True, force_sync=False)
+            elif (getattr(self, "split_on_speaker_change", False)
+                  and speaker != self.spans[-1][4]):
+                # --input mix source labels: one refine line per side, so a
+                # 自分 reply is never majority-voted into a 相手 line.
+                self.maybe_refine(seg_start, force=True, force_sync=False)
         self.spans.append((seg_start, seg_end, lang, text, speaker))
+
+    # Set by main() for --input mix without --speakers (source labels).
+    split_on_speaker_change = False
 
     MIN_TURN_S = 0.3  # shorter diarization turns aren't worth a separate ASR call
 
@@ -1990,9 +2074,14 @@ def run_stream(chunks, vad, sample_rate: int, asr: RoutedASR, stats: SessionStat
                history: AudioHistory | None = None,
                translator_worker: "TranslationWorker | None" = None,
                speaker_labeler=None, stop_event: "threading.Event | None" = None,
-               control: "ControlQueue | None" = None):
+               control: "ControlQueue | None" = None,
+               source_activity: "SourceActivity | None" = None):
     """Drive the VAD -> ASR pipeline over `chunks` until it's exhausted or
     `stop_event` is set.
+
+    `source_activity` (--input mix only) is the SourceActivity that
+    mix_chunks() fills; finals are labeled from it when no speaker_labeler
+    is active.
 
     `stop_event` is the cancellation hook for an app embedding this module:
     the CLI itself still relies on KeyboardInterrupt (unchanged), but a
@@ -2026,7 +2115,8 @@ def run_stream(chunks, vad, sample_rate: int, asr: RoutedASR, stats: SessionStat
             if drain_segments(vad, sample_rate, asr, stats, printer, history, early_lang,
                               refiner=refiner,
                               translator_worker=translator_worker,
-                              speaker_labeler=speaker_labeler):
+                              speaker_labeler=speaker_labeler,
+                              source_activity=source_activity):
                 early_lang = None
             if refiner is not None:
                 refiner.maybe_refine(int(audio_pos * sample_rate), force=True)
@@ -2054,7 +2144,8 @@ def run_stream(chunks, vad, sample_rate: int, asr: RoutedASR, stats: SessionStat
         if drain_segments(vad, sample_rate, asr, stats, printer, history, early_lang,
                           refiner=refiner,
                           translator_worker=translator_worker,
-                          speaker_labeler=speaker_labeler):
+                          speaker_labeler=speaker_labeler,
+                          source_activity=source_activity):
             early_lang = None
         if refiner is not None and not vad.is_speech_detected():
             refiner.maybe_refine(int(audio_pos * sample_rate))
@@ -2537,12 +2628,16 @@ def main():
         server.controls = RuntimeControls(asr=asr, translator_pool=translator_pool,
                                           live_vad=live_vad, reset_fn=_do_reset)
 
+    # --input mix only: per-chunk mic/loopback levels for 自分/相手 labels.
+    source_activity = None
+
     def finish(sr):
         live_vad.flush()
         drain_segments(live_vad, sr, asr, stats, printer, history,
                        refiner=refiner,
                        translator_worker=translator_worker,
-                       speaker_labeler=speaker_labeler)
+                       speaker_labeler=speaker_labeler,
+                       source_activity=source_activity)
         if refiner is not None:
             refiner.maybe_refine(0, force=True)
             # maybe_refine(force=True) only blocks on the ONE task it just
@@ -2595,14 +2690,20 @@ def main():
                        translator_worker, speaker_labeler, stop_event=stop_event,
                        control=control)
         elif input_mode == "mix":
+            if speaker_labeler is None:
+                # --speakers keeps its S{n} labels; otherwise label by source.
+                source_activity = SourceActivity(SAMPLE_RATE)
+                if refiner is not None:
+                    refiner.split_on_speaker_change = True
             mixed = mix_chunks(stop_event=stop_event, mic_device_name=args.mic_device,
-                               speaker_device_name=args.speaker_device)
+                               speaker_device_name=args.speaker_device,
+                               activity=source_activity)
             if args.input is None:
                 mixed = _with_default_mix_hint(mixed)
             run_stream(mixed,
                        live_vad, SAMPLE_RATE, asr, stats, printer, refiner, history,
                        translator_worker, speaker_labeler, stop_event=stop_event,
-                       control=control)
+                       control=control, source_activity=source_activity)
         else:
             run_stream(mic_chunks(stop_event=stop_event, device_name=args.mic_device),
                        live_vad, SAMPLE_RATE, asr, stats,

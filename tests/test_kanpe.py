@@ -107,6 +107,43 @@ def test_only_final_captions_are_kept():
     assert app.trigger.last_final_at == 5.0
 
 
+def test_speaker_label_prefixes_caption_lines():
+    # --input mix publishes speaker 自分 / 相手; other inputs send "" (or none)
+    app = kanpe.KanpeApp(kanpe.ClaudeWorker(None), clock=lambda: 5.0)
+    app.handle_caption({"type": "final", "text": "見積もりはいつ出ますか", "speaker": "相手"})
+    app.handle_caption({"type": "final", "text": "確認します", "speaker": "自分"})
+    app.handle_caption({"type": "final", "text": "印なし", "speaker": ""})
+    app.handle_caption({"type": "final", "text": "speaker なし"})
+    assert app.buffer.snapshot() == (
+        4, "相手: 見積もりはいつ出ますか\n自分: 確認します\n印なし\nspeaker なし")
+
+
+def test_own_lines_alone_do_not_auto_trigger():
+    b = kanpe.CaptionBuffer()
+    t = kanpe.Trigger(quiet=0.0, gap=0.0)
+    b.add("質問です", "相手")
+    t.on_final(1.0)
+    assert t.due(2.0, b.other_seq)
+    t.mark_request(2.0, b.seq)
+    b.add("はい、答えます", "自分")       # only the user spoke since the request
+    t.on_final(3.0)
+    assert not t.due(4.0, b.other_seq)
+    b.add("もう一つ質問です", "相手")
+    t.on_final(5.0)
+    assert t.due(6.0, b.other_seq)
+    t.mark_request(6.0, b.seq)
+    b.add("印のない行")                    # unlabeled input: triggers as before
+    t.on_final(7.0)
+    assert t.due(8.0, b.other_seq)
+
+
+def test_prompt_explains_self_and_other_labels():
+    prompt = kanpe.PROMPT_FILE.read_text(encoding="utf-8")
+    assert "自分: " in prompt and "相手: " in prompt
+    assert "自分の発言には返事を作りません" in prompt
+    assert "印が無い行" in prompt
+
+
 # ---------------------------------------------------------------- claude worker
 def test_worker_returns_result_and_restarts_every_n(fake_claude):
     w = kanpe.ClaudeWorker(fake_claude(), restart_every=2, timeout=20)

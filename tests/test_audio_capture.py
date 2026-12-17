@@ -1,6 +1,7 @@
 """Hardware-free regression tests for loopback capture and mixed input."""
 import builtins
 import io
+import json
 import os
 import queue
 import sys
@@ -553,3 +554,190 @@ def test_default_mix_hint_points_to_speaker_on_mic_failure(capsys):
         next(hinted)
     err = capsys.readouterr().err
     assert err.count("--input speaker") == 1
+
+
+# ---- --input mix: 自分 (mic) / 相手 (speaker loopback) labels ---------------
+
+def _chunk(value):
+    return np.full(rt.WINDOW_SIZE, value, dtype=np.float32)
+
+
+def _activity(pairs):
+    """SourceActivity with one recorded chunk per (mic, speaker-or-None)."""
+    act = rt.SourceActivity(rt.SAMPLE_RATE)
+    for mic, spk in pairs:
+        act.record(_chunk(mic), None if spk is None else _chunk(spk))
+    return act
+
+
+def test_source_activity_mic_only_is_self():
+    act = _activity([(0.1, 0.0)] * 10 + [(0.1, None)] * 10)
+    assert act.label(0, 20 * rt.WINDOW_SIZE) == rt.SELF_LABEL == "自分"
+
+
+def test_source_activity_speaker_audible_is_other():
+    act = _activity([(0.0, 0.1)] * 10)
+    assert act.label(0, 10 * rt.WINDOW_SIZE) == rt.OTHER_LABEL == "相手"
+
+
+def test_source_activity_both_sides_is_other():
+    # the partner's voice played on the PC and picked up again by the mic
+    act = _activity([(0.1, 0.1)] * 10)
+    assert act.label(0, 10 * rt.WINDOW_SIZE) == rt.OTHER_LABEL
+
+
+def test_source_activity_short_speaker_burst_below_fraction_is_self():
+    # 1 of 10 chunks (10%) < SOURCE_OTHER_MIN_FRACTION: a notification blip
+    act = _activity([(0.1, 0.0)] * 9 + [(0.1, 0.1)])
+    assert act.label(0, 10 * rt.WINDOW_SIZE) == rt.SELF_LABEL
+
+
+def test_source_activity_silence_is_self_and_unknown_range_is_unlabeled():
+    act = _activity([(0.0, 0.0)] * 4)
+    assert act.label(0, 4 * rt.WINDOW_SIZE) == rt.SELF_LABEL  # PC silent
+    assert act.label(100 * rt.WINDOW_SIZE, 200 * rt.WINDOW_SIZE) == ""
+    assert rt.SourceActivity().label(0, 1000) == ""
+
+
+def test_source_activity_without_positions_uses_last_seconds():
+    sr = rt.SAMPLE_RATE
+    n_old = int(10 * sr / rt.WINDOW_SIZE)  # 10 s of partner speech, long ago
+    n_new = int(4 * sr / rt.WINDOW_SIZE)   # then 4 s of the user alone
+    act = _activity([(0.0, 0.1)] * n_old + [(0.1, 0.0)] * n_new)
+    assert act.label() == rt.SELF_LABEL
+    assert act.label(None, None) == rt.SELF_LABEL
+
+
+def test_source_activity_drops_old_history():
+    act = rt.SourceActivity(rt.SAMPLE_RATE, history_s=1.0)
+    for _ in range(200):  # ~6.4 s, far more than the 1 s kept
+        act.record(_chunk(0.0), _chunk(0.1))
+    assert len(act._chunks) == int(rt.SAMPLE_RATE / rt.WINDOW_SIZE)
+    assert act.label(0, rt.WINDOW_SIZE) == ""  # the start was dropped
+
+
+def _mix_with_activity(monkeypatch, mic_values, spk_values):
+    """Run the real mix_chunks() over aligned fake packets; return (chunks, activity)."""
+    base = time.perf_counter_ns()
+    speaker_all_queued = threading.Event()
+
+    def fake_speaker_chunks(*, stop_event, device_name, _timestamped):
+        for i, v in enumerate(spk_values):
+            yield _packet(base + i * rt.CAPTURE_CHUNK_NS, v)
+        speaker_all_queued.set()
+
+    def fake_mic_chunks(*, stop_event, device_name, _timestamped):
+        assert speaker_all_queued.wait(5.0)
+        for i, v in enumerate(mic_values):
+            yield _packet(base + i * rt.CAPTURE_CHUNK_NS, v)
+
+    monkeypatch.setattr(rt, "mic_chunks", fake_mic_chunks)
+    monkeypatch.setattr(rt, "speaker_chunks", fake_speaker_chunks)
+    act = rt.SourceActivity(rt.SAMPLE_RATE)
+    chunks = list(rt.mix_chunks(activity=act))
+    return chunks, act
+
+
+def test_mix_records_source_levels_without_changing_the_mixed_stream(
+        monkeypatch, fake_mix_backend):
+    n = 20
+    mic = [0.1] * n + [0.0] * n   # user talks first
+    spk = [0.0] * n + [0.2] * n   # then the partner on the PC
+    chunks, act = _mix_with_activity(monkeypatch, mic, spk)
+
+    assert len(chunks) == 2 * n
+    assert all(c.shape == (rt.WINDOW_SIZE,) for c in chunks)
+    np.testing.assert_allclose(chunks[0], 0.1, atol=1e-6)
+    np.testing.assert_allclose(chunks[-1], 0.2, atol=1e-6)
+    w = rt.WINDOW_SIZE
+    assert act.label(0, n * w) == "自分"
+    assert act.label(n * w, 2 * n * w) == "相手"
+
+
+class _SegVad:
+    """Fake VAD holding finished segments for drain_segments()."""
+
+    def __init__(self, segments):
+        self._segs = deque(types.SimpleNamespace(start=s, samples=a) for s, a in segments)
+
+    def empty(self):
+        return not self._segs
+
+    @property
+    def front(self):
+        return self._segs[0]
+
+    def pop(self):
+        self._segs.popleft()
+
+
+class _EchoAsr:
+    """Text chosen by the buffer's last sample value (fast and refine alike)."""
+
+    forced_lang = "ja"
+
+    def __init__(self, texts):
+        self.texts = texts  # {rounded last sample: text}
+
+    def _identify_lang(self, buf, sr):
+        return "ja"
+
+    def transcribe(self, samples, sr, known_lang=None, speech_s=None, live=True, **kw):
+        text = self.texts[round(float(samples[-1]), 2)]
+        return {"text": text, "lang": "ja", "tier": "fake", "lid_ms": 0.0,
+                "decode_ms": 0.0}
+
+
+def _drain_events(q):
+    out = []
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            return out
+        try:
+            out.append(json.loads(item) if isinstance(item, (str, bytes)) else item)
+        except ValueError:
+            continue
+
+
+@pytest.mark.parametrize("with_activity", [True, False])
+def test_mix_finals_and_refines_carry_self_and_other_labels(
+        monkeypatch, fake_mix_backend, tmp_path, with_activity):
+    n = 20
+    w = rt.WINDOW_SIZE
+    chunks, act = _mix_with_activity(monkeypatch, [0.1] * n + [0.0] * n,
+                                     [0.0] * n + [0.2] * n)
+    audio = np.concatenate(chunks)
+    sr = rt.SAMPLE_RATE
+    history = rt.AudioHistory(sr, keep_s=30.0)
+    history.push(audio)
+    printer = rt.PartialPrinter(enabled=False)
+    events = printer.hub.subscribe()
+    asr = _EchoAsr({0.1: "こちらの声です", 0.2: "相手の声です"})
+    transcript = tmp_path / "t.txt"
+    refiner = rt.Refiner(asr, history, sr, printer, transcript_path=str(transcript))
+    refiner.split_on_speaker_change = with_activity
+    vad = _SegVad([(0, audio[:n * w]), (n * w, audio[n * w:])])
+    try:
+        rt.drain_segments(vad, sr, asr, rt.SessionStats(), printer, history,
+                          refiner=refiner,
+                          source_activity=act if with_activity else None)
+        refiner.maybe_refine(0, force=True)
+        refiner._task_queue.join()
+    finally:
+        refiner.close()
+
+    evs = _drain_events(events)
+    finals = [(e["speaker"], e["text"]) for e in evs if e["type"] == "final"]
+    refines = [(e["speaker"], e["text"]) for e in evs if e["type"] == "refine"]
+    if with_activity:
+        assert finals == [("自分", "こちらの声です"), ("相手", "相手の声です")]
+        # split on the source change: one refine line per side
+        assert [s for s, _ in refines] == ["自分", "相手"]
+        lines = transcript.read_text(encoding="utf-8").splitlines()
+        assert [l for l in lines if l.strip()] == ["自分: こちらの声です", "相手: 相手の声です"]
+    else:
+        # other inputs (mic/speaker/wav/ws): no label, as before
+        assert [s for s, _ in finals] == ["", ""]
+        assert all(s == "" for s, _ in refines)

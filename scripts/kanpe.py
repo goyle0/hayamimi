@@ -38,6 +38,7 @@ QUIET_SEC = 2.0
 MIN_GAP_SEC = 8.0
 RESTART_EVERY = 30
 PROMPT_FILE = Path(__file__).with_name("kanpe_prompt.txt")
+SELF_LABEL = "自分"  # realtime_transcribe's --input mix label for the mic side
 
 
 # ---------------------------------------------------------------- captions
@@ -49,15 +50,25 @@ class CaptionBuffer:
         self.max_chars = max_chars
         self.lines: deque[str] = deque()
         self.seq = 0  # bumps on every new final line
+        self.last_speaker = ""  # speaker of the newest line ("" = unlabeled)
+        # seq of the newest line NOT spoken by the user (unlabeled counts):
+        # the auto trigger waits for one, so the user's own talk alone
+        # never asks for a reply hint.
+        self.other_seq = 0
         self.lock = threading.Lock()
 
-    def add(self, text: str) -> None:
+    def add(self, text: str, speaker: str = "") -> None:
         text = (text or "").strip()
         if not text:
             return
+        speaker = (speaker or "").strip()
+        line = f"{speaker}: {text}" if speaker else text
         with self.lock:
-            self.lines.append(text)
+            self.lines.append(line)
+            self.last_speaker = speaker
             self.seq += 1
+            if speaker != SELF_LABEL:
+                self.other_seq = self.seq
             while len(self.lines) > self.max_lines:
                 self.lines.popleft()
             while len(self.lines) > 1 and sum(len(s) for s in self.lines) > self.max_chars:
@@ -296,7 +307,7 @@ class KanpeApp:
 
     def handle_caption(self, event: dict) -> None:
         if event.get("type") == "final":
-            self.buffer.add(event.get("text", ""))
+            self.buffer.add(event.get("text", ""), event.get("speaker") or "")
             self.trigger.on_final(self.clock())
 
     def caption_loop(self) -> None:
@@ -354,8 +365,8 @@ class KanpeApp:
                 self.manual.clear()
                 self.request_once()
                 continue
-            seq, _ = self.buffer.snapshot()
-            if self.trigger.due(self.clock(), seq):
+            # other_seq, not seq: new lines that are all 自分 don't trigger.
+            if self.trigger.due(self.clock(), self.buffer.other_seq):
                 self.request_once()
 
 

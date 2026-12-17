@@ -125,6 +125,13 @@ reported on stderr and falls back to mic-only; a failed microphone stops the
 stream. This is one mixed transcript, with no separate tracks or acoustic
 echo cancellation. Use headphones to avoid capturing the call audio twice.
 
+In `mix`, captions (finals, refines and the `--transcript` file) carry a
+source label: `相手` ("other side") when the PC output was audible during the
+utterance, `自分` ("me") when only the mic was (the partner's voice picked up
+by the mic from the speakers still counts as `相手`). All other participants
+share the one `相手` label; they are not split per person. With `--speakers`
+the S1/S2 labels are used instead, as before.
+
 By default both modes use the system's default input/output device. If you
 have more than one mic or output device, `--list-audio-devices` prints what's
 available, and `--mic-device NAME` / `--speaker-device NAME` (substring
