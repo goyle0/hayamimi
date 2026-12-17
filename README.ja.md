@@ -130,7 +130,10 @@ RDPクライアント側でマイクリダイレクトを有効にするか（`m
 
 `scripts/kanpe.py`は、`--serve`の字幕（`http://127.0.0.1:8833/events`）を
 読み、相手への返事の案（カンペ）を作って`127.0.0.1:8834`で配ります。
-Chrome拡張機能（`chrome_extension/`）のサイドパネルの上に表示されます。
+Chrome拡張機能（`chrome_extension/`）のサイドパネルの上と、字幕の画面
+（`http://localhost:8833/dashboard`）の「いま聞き取り中」の下に表示されます。
+8834を使えるのは、拡張機能と8833の字幕の画面だけです（ほかのサイトの
+ページからの`POST`は403で断ります）。
 
 ```bash
 .venv\Scripts\python scripts\realtime_transcribe.py --input mix --serve

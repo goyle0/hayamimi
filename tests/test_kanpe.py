@@ -206,10 +206,18 @@ def served():
     server.server_close()
 
 
-def _post(url, body=None):
+def _post(url, body=None, origin=None):
     data = json.dumps(body).encode() if body is not None else b""
-    req = urllib.request.Request(url, data=data, method="POST",
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if origin:
+        headers["Origin"] = origin
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.headers, json.loads(r.read())
+
+
+def _get(url, origin=None):
+    req = urllib.request.Request(url, headers={"Origin": origin} if origin else {})
     with urllib.request.urlopen(req, timeout=5) as r:
         return r.headers, json.loads(r.read())
 
@@ -217,13 +225,13 @@ def _post(url, body=None):
 def test_http_health_now_auto_and_cors(served):
     app, base = served
     with urllib.request.urlopen(base + "/health", timeout=5) as r:
-        assert r.headers["Access-Control-Allow-Origin"] == "*"
+        assert "Access-Control-Allow-Origin" not in r.headers  # no Origin, no echo
         health = json.loads(r.read())
     assert health["ok"] is True and health["auto"] is True
 
-    headers, body = _post(base + "/now")
+    headers, body = _post(base + "/now")       # no Origin (curl) -> allowed
     assert body == {"ok": True} and app.manual.is_set()
-    assert headers["Access-Control-Allow-Origin"] == "*"
+    assert "Access-Control-Allow-Origin" not in headers
 
     q = app.hub.subscribe()
     _, body = _post(base + "/auto", {"on": False})
@@ -242,6 +250,71 @@ def test_http_health_now_auto_and_cors(served):
     with pytest.raises(urllib.error.HTTPError) as e:
         urllib.request.urlopen(base + "/nope", timeout=5)
     assert e.value.code == 404
+
+
+def test_caption_origins_from_caption_url():
+    assert kanpe.caption_origins("http://127.0.0.1:8833/events") == {
+        "http://127.0.0.1:8833", "http://localhost:8833"}
+    assert kanpe.caption_origins("http://localhost:9000/events") == {
+        "http://127.0.0.1:9000", "http://localhost:9000"}
+
+
+@pytest.mark.parametrize("origin", [
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+    "http://localhost:8833",
+    "http://127.0.0.1:8833",
+])
+def test_http_allowed_origin_is_echoed(served, origin):
+    app, base = served
+    headers, health = _get(base + "/health", origin)
+    assert health["ok"] is True
+    assert headers["Access-Control-Allow-Origin"] == origin
+    assert "Origin" in headers["Vary"]
+
+    headers, body = _post(base + "/now", origin=origin)
+    assert body == {"ok": True} and app.manual.is_set()
+    assert headers["Access-Control-Allow-Origin"] == origin
+
+    req = urllib.request.Request(base + "/now", method="OPTIONS",
+                                 headers={"Origin": origin})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert r.status == 204
+        assert r.headers["Access-Control-Allow-Origin"] == origin
+
+
+@pytest.mark.parametrize("origin", [
+    "https://evil.example",
+    "http://localhost:8834",       # not the caption server's port
+    "http://localhost:88330",
+    "null",
+])
+def test_http_foreign_origin_is_refused(served, origin):
+    app, base = served
+    headers, _ = _get(base + "/health", origin)
+    assert "Access-Control-Allow-Origin" not in headers
+    assert "Origin" in headers["Vary"]
+
+    for path, body in (("/now", None), ("/auto", {"on": False})):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _post(base + path, body, origin=origin)
+        assert e.value.code == 403
+        assert "Access-Control-Allow-Origin" not in e.value.headers
+    assert not app.manual.is_set()
+    assert app.trigger.auto is True
+
+    req = urllib.request.Request(base + "/now", method="OPTIONS",
+                                 headers={"Origin": origin})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert "Access-Control-Allow-Origin" not in r.headers
+
+
+def test_http_events_cors_follows_origin(served):
+    app, base = served
+    for origin, expect in (("http://localhost:8833", "http://localhost:8833"),
+                           ("https://evil.example", None)):
+        req = urllib.request.Request(base + "/events", headers={"Origin": origin})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.headers.get("Access-Control-Allow-Origin") == expect
 
 
 def test_http_events_streams_status_then_latest_hint(served):

@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -358,7 +359,29 @@ class KanpeApp:
                 self.request_once()
 
 
+def caption_origins(caption_url: str) -> set[str]:
+    """Origins of the caption server's own pages (its /dashboard).
+
+    Both localhost and 127.0.0.1 are allowed for the caption server's port,
+    since the dashboard may be opened under either name.
+    """
+    parts = urllib.parse.urlsplit(caption_url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    scheme = parts.scheme or "http"
+    hosts = {parts.hostname or "127.0.0.1"}
+    if hosts & {"localhost", "127.0.0.1"}:
+        hosts |= {"localhost", "127.0.0.1"}
+    return {f"{scheme}://{h}:{port}" for h in hosts}
+
+
+def origin_allowed(origin: str, allowed: set[str]) -> bool:
+    """Only the Chrome extension and the caption dashboard may use kanpe."""
+    return origin.startswith("chrome-extension://") or origin in allowed
+
+
 def make_handler(app: KanpeApp):
+    allowed = caption_origins(app.caption_url)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -366,9 +389,22 @@ def make_handler(app: KanpeApp):
             pass
 
         def _cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            # Echo the Origin back only when it is ours; any other page gets
+            # no CORS header, so the browser keeps it from reading replies.
+            origin = self.headers.get("Origin")
+            if origin and origin_allowed(origin, allowed):
+                self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def _foreign(self) -> bool:
+            """True for a request sent by some other site's page.
+
+            Requests without an Origin header (curl, tests) are let through.
+            """
+            origin = self.headers.get("Origin")
+            return bool(origin) and not origin_allowed(origin, allowed)
 
         def _json(self, code: int, obj: dict) -> None:
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -397,7 +433,9 @@ def make_handler(app: KanpeApp):
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length else b""
-            if self.path == "/now":
+            if self._foreign():
+                self._json(403, {"error": "origin not allowed"})
+            elif self.path == "/now":
                 app.manual.set()
                 self._json(200, {"ok": True})
             elif self.path == "/auto":

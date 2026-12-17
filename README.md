@@ -139,7 +139,10 @@ access) -- enable microphone redirection in your RDP client instead (in
 `scripts/kanpe.py` reads the `--serve` caption stream
 (`http://127.0.0.1:8833/events`), drafts a short reply hint ("kanpe", a
 cue card) for the latest question, and serves it on `127.0.0.1:8834`. The
-Chrome extension (`chrome_extension/`) shows it at the top of the side panel.
+Chrome extension (`chrome_extension/`) shows it at the top of the side panel,
+and the caption dashboard (`http://localhost:8833/dashboard`) shows it under
+the live strip. Only the extension and the caption server's own pages may
+use 8834; POSTs from any other site's page get 403.
 
 ```bash
 .venv\Scripts\python scripts\realtime_transcribe.py --input mix --serve
