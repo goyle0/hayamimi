@@ -134,6 +134,29 @@ access) -- enable microphone redirection in your RDP client instead (in
 `mstsc`: Show Options > Local Resources > Remote audio > Recording >
 "Record from this computer"), or run hayamimi at the local console.
 
+## Kanpe (live reply hints)
+
+`scripts/kanpe.py` reads the `--serve` caption stream
+(`http://127.0.0.1:8833/events`), drafts a short reply hint ("kanpe", a
+cue card) for the latest question, and serves it on `127.0.0.1:8834`. The
+Chrome extension (`chrome_extension/`) shows it at the top of the side panel.
+
+```bash
+.venv\Scripts\python scripts\realtime_transcribe.py --input mix --serve
+.venv\Scripts\python scripts\kanpe.py                 # in another window
+.venv\Scripts\python scripts\kanpe.py --manual-only   # start with auto off
+```
+
+- A hint is drafted automatically after 2 s of caption silence (at most one
+  request per 8 s, and only when there is a new caption). The panel's
+  "自動" box toggles this; "いま作る" asks right away.
+- **The recent caption lines (up to 40 lines / 1500 chars) are sent to
+  Anthropic through the local Claude Code CLI (`claude -p --model haiku`).**
+  You need to be signed in to Claude Code (no API key). Don't start it, or
+  turn auto off, for meetings whose content must not leave the PC.
+- If `claude` is missing or dies, the panel says so and captions keep
+  working as before.
+
 ## Embedding in another app
 
 `scripts/realtime_transcribe.py`'s pieces (`RoutedASR`, `build_vad`,

@@ -126,6 +126,27 @@ RDPクライアント側でマイクリダイレクトを有効にするか（`m
 [録音] > [このコンピューターで録音する]）、PC本体のコンソールで直接
 実行してください。
 
+## カンペ（会議中の返事の案）
+
+`scripts/kanpe.py`は、`--serve`の字幕（`http://127.0.0.1:8833/events`）を
+読み、相手への返事の案（カンペ）を作って`127.0.0.1:8834`で配ります。
+Chrome拡張機能（`chrome_extension/`）のサイドパネルの上に表示されます。
+
+```bash
+.venv\Scripts\python scripts\realtime_transcribe.py --input mix --serve
+.venv\Scripts\python scripts\kanpe.py            # 別の窓で
+.venv\Scripts\python scripts\kanpe.py --manual-only   # 自動を切って起動
+```
+
+- 字幕が2秒途切れると自動で作ります（前の依頼から8秒以上あけ、新しい
+  字幕があるときだけ）。パネルの「自動」で入切、「いま作る」で手動です。
+- **字幕の直近の文（最大40行・1500字）は、このPCのClaude Code CLI
+  （`claude -p --model haiku`）を通してAnthropicへ送られます。** Claude Code
+  へのサインインが必要です（APIキーは不要）。送りたくない会議では起動
+  しないか、自動を切ってください。
+- `claude`が見つからない・止まったときは、パネルに理由が出るだけで、
+  字幕はそのまま動きます。
+
 ## 他アプリへの組み込み
 
 `scripts/realtime_transcribe.py`の各部品（`RoutedASR`、`build_vad`、

@@ -20,6 +20,20 @@
   </div>
 </header>
 
+<section class="kanpe" id="kanpe" data-state="down" aria-label="カンペ（返事の案）">
+  <div class="kanpe-head">
+    <span class="kanpe-title">カンペ</span>
+    <span class="kanpe-status" id="kanpe-status">カンペは止まっています</span>
+    <span class="kanpe-tools">
+      <label class="kanpe-auto" title="字幕が途切れたら自動で作る"><input type="checkbox" id="kanpe-auto" checked> 自動</label>
+      <button type="button" id="kanpe-now" title="いまの字幕から返事の案を作る">いま作る</button>
+    </span>
+  </div>
+  <div class="kanpe-text" id="kanpe-text" aria-live="polite"></div>
+  <div class="kanpe-time" id="kanpe-time"></div>
+  <ol class="kanpe-old" id="kanpe-old"></ol>
+</section>
+
 <nav class="tabs" role="tablist">
   <button type="button" role="tab" id="tab-live" aria-selected="true" aria-controls="feed-live">字幕</button>
   <button type="button" role="tab" id="tab-refined" aria-selected="false" aria-controls="feed-refined">清書</button>
@@ -48,5 +62,6 @@
 <div class="toast" id="toast" role="status" hidden></div>
 
 <script src="sidepanel.js"></script>
+<script src="kanpe.js"></script>
 </body>
 </html>

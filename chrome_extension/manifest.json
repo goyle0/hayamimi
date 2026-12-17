@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "早耳字幕",
-  "version": "0.1.0",
-  "description": "PCで動いている早耳（hayamimi）の字幕を、Chromeのサイドパネルに表示します。音声は扱わず、早耳の字幕サーバーから文字だけを受け取ります。",
+  "version": "0.2.0",
+  "description": "PCで動いている早耳（hayamimi）の字幕と、返事の案（カンペ）を、Chromeのサイドパネルに表示します。音声は扱わず、PCの中の早耳とカンペの口から文字だけを受け取ります。",
   "minimum_chrome_version": "116",
   "permissions": ["sidePanel", "storage"],
-  "host_permissions": ["http://127.0.0.1:8833/*"],
+  "host_permissions": ["http://127.0.0.1:8833/*", "http://127.0.0.1:8834/*"],
   "background": {
     "service_worker": "background.js"
   },
