@@ -328,6 +328,8 @@ def test_mic_stream_that_goes_silent_is_reopened(monkeypatch, capsys):
     )
     monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
     monkeypatch.setattr(rt, "MIC_STALL_S", 0.2)
+    notices = []
+    monkeypatch.setattr(rt, "_capture_notice_sink", notices.append)
 
     stop = threading.Event()
     chunks = rt.mic_chunks(stop_event=stop)
@@ -344,6 +346,11 @@ def test_mic_stream_that_goes_silent_is_reopened(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "no audio from the microphone" in err
     assert "microphone reopened" in err
+    # The same two events reach the dashboard as short Japanese sentences.
+    assert [n["type"] for n in notices] == ["capture_notice", "capture_notice"]
+    assert "開き直しています" in notices[0]["text"]
+    assert "マイクが戻りました" in notices[1]["text"]
+    assert all(isinstance(n["at"], float) for n in notices)
 
 
 def test_speaker_capture_failure_is_reported_with_endpoint_context(monkeypatch):
@@ -1033,3 +1040,98 @@ def test_stderr_log_unwritable_path_warns_and_keeps_going(tmp_path, monkeypatch)
     rt._install_stderr_log(str(tmp_path / "missing-dir" / "x.log"))
     assert "[log] cannot write" in console.getvalue()
     assert rt.sys.stderr is console
+
+
+def test_capture_notice_goes_to_stderr_and_the_sink(monkeypatch, capsys):
+    got = []
+    monkeypatch.setattr(rt, "_capture_notice_sink", got.append)
+    rt._capture_notice("[mix] something", "日本語の知らせ")
+    assert capsys.readouterr().err == "[mix] something\n"
+    assert len(got) == 1
+    assert got[0]["type"] == "capture_notice" and got[0]["text"] == "日本語の知らせ"
+
+
+def test_capture_notice_without_a_sink_or_with_a_broken_sink(monkeypatch, capsys):
+    monkeypatch.setattr(rt, "_capture_notice_sink", None)
+    rt._capture_notice("[mic] a", "あ")
+
+    def broken(event):
+        raise RuntimeError("dashboard gone")
+
+    monkeypatch.setattr(rt, "_capture_notice_sink", broken)
+    rt._capture_notice("[mic] b", "い")  # must not raise into audio capture
+    assert capsys.readouterr().err == "[mic] a\n[mic] b\n"
+
+
+def test_mix_speaker_notices_reach_the_dashboard(monkeypatch, capsys, fake_mix_backend):
+    notices = []
+    monkeypatch.setattr(rt, "_capture_notice_sink", notices.append)
+    values = _run_clock_skew(monkeypatch, 3_000_000_000)
+    assert 0.75 in values
+    texts = [n["text"] for n in notices]
+    assert any("相手の声の時刻" in t and "合わせ直しました" in t for t in texts)
+    assert "re-aligned" in capsys.readouterr().err
+
+
+def test_mix_speaker_failure_and_recovery_notices(monkeypatch, capsys, fake_mix_backend):
+    notices = []
+    monkeypatch.setattr(rt, "_capture_notice_sink", notices.append)
+    base = time.perf_counter_ns()
+    later = base + 1_000_000_000
+    recovered = threading.Event()
+    calls = []
+
+    def fake_mic_chunks(*, stop_event, device_name, _timestamped):
+        yield _packet(base, 0.25)
+        assert recovered.wait(2.0)
+        time.sleep(0.05)
+        yield _packet(later, 0.25)
+
+    def flaky_speaker_chunks(*, stop_event, device_name, _timestamped):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("loopback lost")
+        recovered.set()
+        yield _packet(later, 0.5)
+        stop_event.wait(2.0)
+
+    monkeypatch.setattr(rt, "SPEAKER_RETRY_S", 0.01)
+    monkeypatch.setattr(rt, "mic_chunks", fake_mic_chunks)
+    monkeypatch.setattr(rt, "speaker_chunks", flaky_speaker_chunks)
+
+    assert [float(chunk[0]) for chunk in rt.mix_chunks()] == [0.25, 0.75]
+    texts = [n["text"] for n in notices]
+    assert len(texts) == 2
+    assert "取り込みに失敗しました" in texts[0] and "試し直しています" in texts[0]
+    assert "取り込みが戻りました" in texts[1]
+    assert "loopback lost" not in "".join(texts)  # no raw exception text on screen
+
+
+def test_hub_replays_the_latest_capture_notice_to_a_new_dashboard():
+    import json as _json
+    from subtitle_server import EventHub
+
+    hub = EventHub()
+    hub.publish({"type": "capture_notice", "text": "一つ目", "at": 1.0})
+    hub.publish({"type": "capture_notice", "text": "二つ目", "at": 2.0})
+    hub.publish({"type": "partial", "text": "字幕"})
+
+    late = hub.subscribe()
+    replay = _json.loads(late.get_nowait())
+    assert replay["text"] == "二つ目" and replay["type"] == "capture_notice"
+    assert late.empty()  # captions and notices are the only live traffic
+    hub.unsubscribe(late)
+
+    fresh = EventHub().subscribe()
+    assert fresh.empty()
+
+
+def test_dashboard_has_a_one_line_capture_notice_that_fades():
+    from subtitle_server import DASHBOARD_HTML
+
+    assert 'id="capture-notice"' in DASHBOARD_HTML
+    assert 'ev.type === "capture_notice"' in DASHBOARD_HTML
+    assert "NOTICE_DIM_S" in DASHBOARD_HTML and "NOTICE_HIDE_S" in DASHBOARD_HTML
+    # AI/engine text goes in with textContent, never innerHTML
+    assert "noticeEl.textContent" in DASHBOARD_HTML
+    assert "noticeEl.innerHTML" not in DASHBOARD_HTML

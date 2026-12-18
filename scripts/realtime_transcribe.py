@@ -473,6 +473,24 @@ def _resolve_mic_device(name: "str | None" = None):
     raise RuntimeError("no microphone input device found at all -- see --list-audio-devices")
 
 
+# Where capture notices go besides stderr: main() points this at the EventHub
+# so the dashboard can show them.  None (tests, embedding apps) = stderr only.
+_capture_notice_sink: "Callable[[dict], None] | None" = None
+
+
+def _capture_notice(stderr_line: str, text_ja: str) -> None:
+    """Print a capture notice to stderr (unchanged, it also goes to the .log)
+    and hand a short Japanese sentence to the dashboard."""
+    print(stderr_line, file=sys.stderr)
+    sink = _capture_notice_sink
+    if sink is None:
+        return
+    try:
+        sink({"type": "capture_notice", "text": text_ja, "at": time.time()})
+    except Exception:
+        pass  # a notice must never break audio capture
+
+
 def mic_chunks(stop_event: "threading.Event | None" = None,
                device_name: "str | None" = None,
                _timestamped: bool = False):
@@ -527,7 +545,8 @@ def mic_chunks(stop_event: "threading.Event | None" = None,
             with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
                                  blocksize=WINDOW_SIZE, device=device, callback=callback):
                 if reopened:
-                    print("[mic] microphone reopened; captions resume", file=sys.stderr)
+                    _capture_notice("[mic] microphone reopened; captions resume",
+                                    "マイクが戻りました。字幕を続けます")
                 opened = True
                 last_packet = time.monotonic()
                 while not _stopped():
@@ -541,14 +560,16 @@ def mic_chunks(stop_event: "threading.Event | None" = None,
                     yield item
                 else:
                     return
-            print(f"[mic] no audio from the microphone for {MIC_STALL_S:.0f}s "
-                  f"(device unplugged or switched?); reopening it", file=sys.stderr)
+            _capture_notice(f"[mic] no audio from the microphone for {MIC_STALL_S:.0f}s "
+                            f"(device unplugged or switched?); reopening it",
+                            f"マイクの音が {MIC_STALL_S:.0f} 秒来ないので、開き直しています")
         except sd.PortAudioError as exc:
             if not opened:
                 # Never got a working stream: keep the actionable message.
                 raise _mic_open_error(sd, device, exc) from exc
-            print(f"[mic] the microphone stream failed ({exc}); retrying in "
-                  f"{MIC_REOPEN_RETRY_S:.0f}s", file=sys.stderr)
+            _capture_notice(f"[mic] the microphone stream failed ({exc}); retrying in "
+                            f"{MIC_REOPEN_RETRY_S:.0f}s",
+                            f"マイクの取り込みに失敗しました。{MIC_REOPEN_RETRY_S:.0f} 秒後に試し直します")
             if _pause(MIC_REOPEN_RETRY_S):
                 return
         reopened = True
@@ -558,8 +579,9 @@ def mic_chunks(stop_event: "threading.Event | None" = None,
         try:
             device = _resolve_mic_device(device_name)
         except RuntimeError as exc:
-            print(f"[mic] no microphone to reopen yet ({exc}); retrying in "
-                  f"{MIC_REOPEN_RETRY_S:.0f}s", file=sys.stderr)
+            _capture_notice(f"[mic] no microphone to reopen yet ({exc}); retrying in "
+                            f"{MIC_REOPEN_RETRY_S:.0f}s",
+                            f"マイクが見つかりません。{MIC_REOPEN_RETRY_S:.0f} 秒ごとに探しています")
             if _pause(MIC_REOPEN_RETRY_S):
                 return
 
@@ -753,8 +775,11 @@ def speaker_chunks(stop_event: "threading.Event | None" = None,
                                     continue
                                 skipping = False
                                 last_end_ns = None
-                                print(f"[mix] dropped {dropped} stale speaker chunks "
-                                      "after a stall; re-synced", file=sys.stderr)
+                                _capture_notice(
+                                    f"[mix] dropped {dropped} stale speaker chunks "
+                                    "after a stall; re-synced",
+                                    f"相手の声の取り込みが遅れたので、古い音 {dropped} 個を"
+                                    "捨てて取り直しました")
                                 dropped = 0
                             last_end_ns = _next_capture_end_ns(last_end_ns)
                             item = _CapturedChunk(last_end_ns, samples)
@@ -1035,7 +1060,8 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
         except queue.Empty:
             return
         speaker_error_reported = True
-        print(f"[mix] speaker loopback capture stopped: {exc}", file=sys.stderr)
+        _capture_notice(f"[mix] speaker loopback capture stopped: {exc}",
+                        "相手の声（スピーカー）の取り込みに失敗しました。試し直しています")
 
     try:
         while True:
@@ -1069,7 +1095,8 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
                 # the failed attempts so a later loss is reported again.
                 _drain_available(spk_fatal, deque())
                 speaker_error_reported = False
-                print("[mix] speaker loopback capture resumed", file=sys.stderr)
+                _capture_notice("[mix] speaker loopback capture resumed",
+                                "相手の声（スピーカー）の取り込みが戻りました")
             mic_chunk = mic_packet.samples
             if (spk_packet is not None and
                     len(spk_packet.samples) == len(mic_chunk)):
@@ -1080,8 +1107,9 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
                 mixed = mic_chunk
                 spk_samples = None
                 if speaker_sync.missed(pending_speaker, target_ns):
-                    print("[mix] speaker audio was out of sync with the mic "
-                          "(clock drift or a stall); re-aligned", file=sys.stderr)
+                    _capture_notice("[mix] speaker audio was out of sync with the mic "
+                                    "(clock drift or a stall); re-aligned",
+                                    "相手の声の時刻がマイクとずれたので、合わせ直しました")
             if activity is not None:
                 activity.record(mic_chunk, spk_samples)
             yield mixed
@@ -2739,6 +2767,8 @@ def main():
     # without running a local HTTP server at all. --serve just adds that
     # HTTP layer as an optional front end over the same hub.
     hub = EventHub()
+    global _capture_notice_sink
+    _capture_notice_sink = hub.publish  # dashboard line "what happened in capture"
     # Review round 1: a POST /reset (or any other future control operation)
     # must run ON the decode thread, not the HTTP handler thread -- see
     # ControlQueue's docstring. Polled by every run_stream() call below.
