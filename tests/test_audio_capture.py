@@ -827,3 +827,209 @@ def test_mix_finals_and_refines_carry_self_and_other_labels(
         # other inputs (mic/speaker/wav/ws): no label, as before
         assert [s for s, _ in finals] == ["", ""]
         assert all(s == "" for s, _ in refines)
+
+
+def _run_clock_skew(monkeypatch, delta_ns, packets=60):
+    """Mix `packets` mic windows against a speaker whose stamps are `delta_ns`
+    away from the mic's.  The speaker window k only arrives after mic window
+    k-1 was consumed, so a skewed pair never finds a partner by waiting."""
+    base = time.perf_counter_ns() - 60_000_000_000  # deadlines long past
+    step = rt.CAPTURE_CHUNK_NS
+    speaker_put = [threading.Event() for _ in range(packets)]
+    consumed = [threading.Event() for _ in range(packets)]
+
+    def fake_mic_chunks(*, stop_event, device_name, _timestamped):
+        for index in range(packets):
+            assert speaker_put[index].wait(5.0)
+            yield _packet(base + index * step, 0.25)
+
+    def fake_speaker_chunks(*, stop_event, device_name, _timestamped):
+        for index in range(packets):
+            if index:
+                assert consumed[index - 1].wait(5.0)
+            yield _packet(base + index * step + delta_ns, 0.5)
+            speaker_put[index].set()
+        stop_event.wait(5.0)
+
+    monkeypatch.setattr(rt, "mic_chunks", fake_mic_chunks)
+    monkeypatch.setattr(rt, "speaker_chunks", fake_speaker_chunks)
+    mixed = rt.mix_chunks()
+    values = []
+    for index in range(packets):
+        values.append(round(float(next(mixed)[0]), 3))
+        consumed[index].set()
+    mixed.close()
+    return values
+
+
+def test_mix_in_sync_speaker_is_never_realigned(monkeypatch, capsys, fake_mix_backend):
+    values = _run_clock_skew(monkeypatch, 0)
+    assert values == [0.75] * len(values)
+    assert "out of sync" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("delta_ns", [
+    -500_000_000,    # mic stamps run 0.5s ahead of the speaker's
+    3_000_000_000,   # speaker stamps run 3s ahead (a stall burst)
+])
+def test_mix_realigns_speaker_after_clock_skew(
+        monkeypatch, capsys, fake_mix_backend, delta_ns):
+    """The other side's voice must come back within ~1.5s of packets (47)
+    instead of staying silent for the rest of the meeting."""
+    values = _run_clock_skew(monkeypatch, delta_ns)
+    assert 0.75 in values[:rt.MIX_RESYNC_AFTER_CHUNKS + 15]
+    first = values.index(0.75)
+    assert values[first:] == [0.75] * (len(values) - first)
+    assert capsys.readouterr().err.count("re-aligned") == 1
+
+
+def test_mix_without_speaker_packets_is_never_realigned(
+        monkeypatch, capsys, fake_mix_backend):
+    base = time.perf_counter_ns() - 60_000_000_000
+
+    def fake_mic_chunks(*, stop_event, device_name, _timestamped):
+        for index in range(rt.MIX_RESYNC_AFTER_CHUNKS * 2):
+            yield _packet(base + index * rt.CAPTURE_CHUNK_NS, 0.25)
+
+    def silent_speaker_chunks(*, stop_event, device_name, _timestamped):
+        stop_event.wait(5.0)
+        return
+        yield  # pragma: no cover - makes this a generator
+
+    monkeypatch.setattr(rt, "mic_chunks", fake_mic_chunks)
+    monkeypatch.setattr(rt, "speaker_chunks", silent_speaker_chunks)
+
+    assert [round(float(c[0]), 3) for c in rt.mix_chunks()] == \
+        [0.25] * (rt.MIX_RESYNC_AFTER_CHUNKS * 2)
+    assert "out of sync" not in capsys.readouterr().err
+
+
+def test_speaker_capture_drops_stale_burst_after_a_stall(monkeypatch, capsys):
+    """After a stall SoundCard returns the missed time as a burst of packets.
+    Their stamps must not run ahead of the wall clock by more than the lead
+    limit, and the capture must be back on the wall clock afterwards."""
+    window = rt.CAPTURE_CHUNK_NS
+    steps = [window] * 5 + [3_000_000_000] + [0] * 100 + [window] * 20
+    clock = {"now": 10_000_000_000}
+    now_at = []
+    done = threading.Event()
+    release = threading.Event()
+
+    @contextmanager
+    def fake_com_scope():
+        yield
+
+    class Speaker:
+        id = "speaker-id"
+        name = "Fake Speakers"
+
+    class Recorder:
+        calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def record(self, numframes):
+            index = self.calls
+            self.calls += 1
+            if index < len(steps):
+                clock["now"] += steps[index]
+            else:
+                done.set()
+                release.wait(5.0)
+            now_at.append(clock["now"])
+            # The sample value is the call index, to find each packet's clock.
+            value = np.full(numframes, float(index), dtype=np.float32)
+            return np.column_stack([value, value])
+
+    class Microphone:
+        channels = 2
+
+        def recorder(self, **kwargs):
+            return Recorder()
+
+    fake_sc = types.SimpleNamespace(get_microphone=lambda **kwargs: Microphone())
+    monkeypatch.setattr(rt.sys, "platform", "win32")
+    monkeypatch.setattr(rt, "_import_soundcard", lambda: fake_sc)
+    monkeypatch.setattr(rt, "_windows_com_initialized", fake_com_scope)
+    monkeypatch.setattr(rt, "_resolve_loopback_speaker", lambda name=None: Speaker())
+    monkeypatch.setattr(rt.time, "perf_counter_ns", lambda: clock["now"])
+
+    stop = threading.Event()
+    received = []
+
+    def consume():
+        for packet in rt.speaker_chunks(stop_event=stop, _timestamped=True):
+            received.append(packet)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    consumer.start()
+    assert done.wait(5.0)
+    time.sleep(0.3)  # let the consumer take the queued packets
+    stop.set()
+    release.set()
+    consumer.join(timeout=5.0)
+
+    assert len(received) > 20
+    for packet in received:
+        index = int(packet.samples[0])
+        lead = packet.end_ns - now_at[index]
+        assert lead <= rt.SPEAKER_MAX_LEAD_NS + rt.CAPTURE_CHUNK_NS, (index, lead)
+    # Back on the wall clock once the stall's burst has been dropped.
+    tail = [p for p in received if int(p.samples[0]) >= len(steps) - 5
+            and int(p.samples[0]) < len(steps)]
+    assert tail
+    assert all(p.end_ns == now_at[int(p.samples[0])] for p in tail)
+    assert len(received) < len(steps)  # some of the burst was dropped
+    assert "dropped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("transcript, log, no_log, expected", [
+    (None, None, False, None),
+    ("C:/t/2026-12-18_1722.txt", None, False, "C:/t/2026-12-18_1722.log"),
+    ("C:/t/a.txt", "D:/x/my.log", False, "D:/x/my.log"),
+    (None, "D:/x/my.log", False, "D:/x/my.log"),
+    ("C:/t/a.txt", None, True, None),
+    ("C:/t/a.txt", "D:/x/my.log", True, None),
+])
+def test_stderr_log_path(transcript, log, no_log, expected):
+    assert rt._stderr_log_path(transcript, log, no_log) == expected
+
+
+def test_stderr_log_copies_lines_with_a_time_stamp(tmp_path, monkeypatch):
+    path = tmp_path / "meeting.log"
+    console = io.StringIO()
+    monkeypatch.setattr(rt.sys, "stderr", console)
+
+    rt._install_stderr_log(str(path))
+    print("[mix] speaker loopback capture stopped: lost", file=rt.sys.stderr)
+    rt.sys.stderr.write("partial ")
+    rt.sys.stderr.write("line\r\n")
+    rt.sys.stderr.flush()
+
+    assert console.getvalue() == (
+        "[mix] speaker loopback capture stopped: lost\npartial line\r\n")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert "hayamimi started" in lines[0]
+    import re
+    assert re.fullmatch(r"\d\d:\d\d:\d\d \[mix\] speaker loopback capture stopped: lost",
+                        lines[1])
+    assert re.fullmatch(r"\d\d:\d\d:\d\d partial line", lines[2])
+
+
+def test_stderr_log_without_a_path_leaves_stderr_alone(monkeypatch):
+    console = io.StringIO()
+    monkeypatch.setattr(rt.sys, "stderr", console)
+    rt._install_stderr_log(None)
+    assert rt.sys.stderr is console
+
+
+def test_stderr_log_unwritable_path_warns_and_keeps_going(tmp_path, monkeypatch):
+    console = io.StringIO()
+    monkeypatch.setattr(rt.sys, "stderr", console)
+    rt._install_stderr_log(str(tmp_path / "missing-dir" / "x.log"))
+    assert "[log] cannot write" in console.getvalue()
+    assert rt.sys.stderr is console

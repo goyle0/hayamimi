@@ -347,6 +347,14 @@ LOOPBACK_BLOCK_SIZE = WINDOW_SIZE * 4  # SoundCard recommends > record(numframes
 MIX_QUEUE_MAXLEN = 64  # ~2.0s, bounded symmetrically for both hardware clocks
 CAPTURE_CHUNK_NS = int(WINDOW_SIZE / SAMPLE_RATE * 1_000_000_000)
 MIX_SYNC_TOLERANCE_NS = int(1.5 * CAPTURE_CHUNK_NS)
+# The speaker capture stamps packets with max(now, previous + one window), so a
+# stall of its thread makes SoundCard return the missed time as a burst and the
+# stamps run ahead of the wall clock (never to come back by themselves).  Drop
+# bursts that put the stamp more than this ahead and resume from "now".
+SPEAKER_MAX_LEAD_NS = 8 * CAPTURE_CHUNK_NS
+# mix: this many mic windows (~1s) in a row without a speaker match, while
+# speaker packets keep arriving, means the two clocks drifted apart: re-align.
+MIX_RESYNC_AFTER_CHUNKS = 32
 
 # --input mix source labels: the mic carries the user's own voice; the
 # speaker loopback carries everyone else (and never the user's voice).
@@ -725,10 +733,29 @@ def speaker_chunks(stop_event: "threading.Event | None" = None,
                         samplerate=SAMPLE_RATE,
                         channels=record_channels,
                         blocksize=LOOPBACK_BLOCK_SIZE) as rec:
+                    skipping = False
+                    dropped = 0
                     while not capture_stop.is_set():
                         samples = _downmix_loopback(
                             rec.record(numframes=WINDOW_SIZE))
                         if _timestamped:
+                            now_ns = time.perf_counter_ns()
+                            if (not skipping and last_end_ns is not None and
+                                    last_end_ns + CAPTURE_CHUNK_NS - now_ns
+                                    > SPEAKER_MAX_LEAD_NS):
+                                skipping = True
+                            if skipping:
+                                if last_end_ns > now_ns:
+                                    # Stale zeros SoundCard filled in for the
+                                    # stalled time: drop until the clock is
+                                    # caught up instead of stamping the future.
+                                    dropped += 1
+                                    continue
+                                skipping = False
+                                last_end_ns = None
+                                print(f"[mix] dropped {dropped} stale speaker chunks "
+                                      "after a stall; re-synced", file=sys.stderr)
+                                dropped = 0
                             last_end_ns = _next_capture_end_ns(last_end_ns)
                             item = _CapturedChunk(last_end_ns, samples)
                         else:
@@ -772,13 +799,63 @@ def _put_latest(q, item) -> None:
                 continue
 
 
-def _drain_available(q, pending) -> None:
+class _SpeakerSync:
+    """Re-alignment state for mix_chunks()'s speaker packets.
+
+    Speaker packets are re-stamped by `offset_ns` as they arrive.  If the mic
+    keeps finding no partner for MIX_RESYNC_AFTER_CHUNKS windows although
+    speaker packets keep arriving, the two timelines drifted apart (a stall
+    that pushed one clock ahead, or two hardware clocks running at different
+    rates) and `offset_ns` is moved so the newest speaker packet lines up with
+    the mic's current time.
+    """
+
+    def __init__(self):
+        self.offset_ns = 0
+        self.reset_counts()
+
+    def reset_counts(self) -> None:
+        self.starved_mic = 0
+        self.unmatched_spk = 0
+        self.last_spk_end_ns = None
+
+    def adopt(self, pending, packet) -> None:
+        if self.offset_ns:
+            packet = packet._replace(end_ns=packet.end_ns - self.offset_ns)
+        pending.append(packet)
+        self.unmatched_spk += 1
+        self.last_spk_end_ns = packet.end_ns
+
+    def matched(self) -> None:
+        self.reset_counts()
+
+    def missed(self, pending, target_ns: int) -> bool:
+        """Count a mic window without a speaker partner; True after a re-align."""
+        self.starved_mic += 1
+        if (self.starved_mic < MIX_RESYNC_AFTER_CHUNKS or
+                self.unmatched_spk < MIX_RESYNC_AFTER_CHUNKS // 2):
+            return False
+        self.offset_ns += self.last_spk_end_ns - target_ns
+        pending.clear()
+        self.reset_counts()
+        return True
+
+
+def _adopt_speaker_packet(pending, packet, sync: "_SpeakerSync | None") -> None:
+    if sync is None:
+        pending.append(packet)
+    else:
+        sync.adopt(pending, packet)
+
+
+def _drain_available(q, pending, sync: "_SpeakerSync | None" = None) -> None:
     """Move every currently queued packet into the chronological buffer."""
     while True:
         try:
-            pending.append(q.get_nowait())
+            packet = q.get_nowait()
         except queue.Empty:
             return
+        _adopt_speaker_packet(pending, packet, sync)
 
 
 def _pop_aligned_speaker(pending, target_ns: int,
@@ -815,9 +892,10 @@ def _pop_aligned_speaker(pending, target_ns: int,
 
 
 def _wait_for_aligned_speaker(spk_q, pending, spk_done,
-                              target_ns: int):
+                              target_ns: int,
+                              sync: "_SpeakerSync | None" = None):
     """Collect available speaker packets, briefly waiting for the closest."""
-    _drain_available(spk_q, pending)
+    _drain_available(spk_q, pending, sync)
     upper_ns = target_ns + MIX_SYNC_TOLERANCE_NS
     while not spk_done.is_set():
         has_nonpast_candidate = any(
@@ -833,13 +911,14 @@ def _wait_for_aligned_speaker(spk_q, pending, spk_done,
         if remaining_ns <= 0:
             break
         try:
-            pending.append(spk_q.get(timeout=remaining_ns / 1_000_000_000))
+            packet = spk_q.get(timeout=remaining_ns / 1_000_000_000)
         except queue.Empty:
             break
-        _drain_available(spk_q, pending)
+        _adopt_speaker_packet(pending, packet, sync)
+        _drain_available(spk_q, pending, sync)
     # The producer can enqueue its final packet and set spk_done in the
     # narrow interval after the first drain but before the loop condition.
-    _drain_available(spk_q, pending)
+    _drain_available(spk_q, pending, sync)
     return _pop_aligned_speaker(
         pending, target_ns)
 
@@ -937,6 +1016,7 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
     mic_thread.start()
     spk_thread.start()
     pending_speaker = deque(maxlen=MIX_QUEUE_MAXLEN)
+    speaker_sync = _SpeakerSync()
     speaker_error_reported = False
 
     def _raise_mic_failure() -> None:
@@ -981,7 +1061,7 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
             # latency.
             target_ns = mic_packet.end_ns
             spk_packet = _wait_for_aligned_speaker(
-                spk_q, pending_speaker, spk_done, target_ns)
+                spk_q, pending_speaker, spk_done, target_ns, speaker_sync)
 
             _report_speaker_failure()
             if spk_packet is not None and speaker_error_reported:
@@ -995,9 +1075,13 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
                     len(spk_packet.samples) == len(mic_chunk)):
                 mixed = np.clip(mic_chunk + spk_packet.samples, -1.0, 1.0)
                 spk_samples = spk_packet.samples
+                speaker_sync.matched()
             else:
                 mixed = mic_chunk
                 spk_samples = None
+                if speaker_sync.missed(pending_speaker, target_ns):
+                    print("[mix] speaker audio was out of sync with the mic "
+                          "(clock drift or a stall); re-aligned", file=sys.stderr)
             if activity is not None:
                 activity.record(mic_chunk, spk_samples)
             yield mixed
@@ -2345,6 +2429,65 @@ def reset_live_session(asr: "RoutedASR | None", refiner: "Refiner | None",
         hub.publish({"type": "session_reset"})
 
 
+def _stderr_log_path(transcript: "str | None", log: "str | None",
+                     no_log: bool) -> "str | None":
+    """Where the stderr log goes: --log PATH, else next to --transcript."""
+    if no_log:
+        return None
+    if log:
+        return log
+    if transcript:
+        return os.path.splitext(transcript)[0] + ".log"
+    return None
+
+
+class _StderrLog:
+    """File-like stderr that also appends each line, time-stamped, to a file.
+
+    The console output is unchanged; a failing log write never breaks it.
+    """
+
+    def __init__(self, stream, log_file):
+        self._stream = stream
+        self._log = log_file
+        self._buf = ""
+        self._lock = threading.Lock()
+
+    def write(self, text):
+        written = self._stream.write(text)
+        try:
+            with self._lock:
+                self._buf += text
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    line = line.rstrip("\r")
+                    if line:
+                        self._log.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+                self._log.flush()
+        except Exception:
+            pass
+        return written
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _install_stderr_log(path: "str | None") -> None:
+    if not path:
+        return
+    try:
+        log_file = open(path, "a", encoding="utf-8", errors="replace")
+        log_file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} --- hayamimi started ---\n")
+        log_file.flush()
+    except OSError as exc:
+        print(f"[log] cannot write {path}: {exc}", file=sys.stderr)
+        return
+    sys.stderr = _StderrLog(sys.stderr, log_file)
+
+
 def _default_input_mode(input_arg, wav_path, platform):
     """Explicit --input wins; else wav if --wav; else mix on Windows, mic elsewhere."""
     if input_arg:
@@ -2407,6 +2550,12 @@ def main():
                          "4class model isn't downloaded.")
     ap.add_argument("--transcript", metavar="PATH",
                     help="append refined transcript lines to this file")
+    ap.add_argument("--log", metavar="PATH",
+                    help="also write the stderr lines ([mic]/[mix] notices, tracebacks) "
+                         "with a time stamp to this file (default with --transcript: the "
+                         "same path with the extension .log)")
+    ap.add_argument("--no-log", action="store_true",
+                    help="do not write the .log file next to --transcript")
     ap.add_argument("--hotwords", metavar="PATH", default="",
                     help="hotword list (one per line) to bias Japanese decoding")
     ap.add_argument("--replace", metavar="PATH", default="",
@@ -2564,6 +2713,8 @@ def main():
             except Exception as exc:
                 print(f"\n(soundcard loopback devices unavailable: {exc})", file=sys.stderr)
         return
+
+    _install_stderr_log(_stderr_log_path(args.transcript, args.log, args.no_log))
 
     if args.mode == "single" and not args.lang:
         ap.error("--mode single requires --lang CODE")
