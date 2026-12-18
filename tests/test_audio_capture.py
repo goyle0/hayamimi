@@ -294,6 +294,58 @@ def test_mic_timestamp_is_taken_in_the_capture_callback(monkeypatch):
     assert callback_thread == [threading.get_ident()]
 
 
+def test_mic_stream_that_goes_silent_is_reopened(monkeypatch, capsys):
+    """A mic whose callbacks stop (unplugged / device switched) must not
+    freeze captions forever: after MIC_STALL_S the stream is reopened."""
+    opens = []
+
+    class InputStream:
+        def __init__(self, *args, callback=None, **kwargs):
+            self.callback = callback
+
+        def __enter__(self):
+            opens.append(len(opens))
+            # First stream delivers one chunk then dies silently; the
+            # reopened stream works again (a different level to tell apart).
+            level = 0.25 if len(opens) == 1 else 0.5
+            self.callback(np.full((rt.WINDOW_SIZE, 1), level, dtype=np.float32),
+                          rt.WINDOW_SIZE, None, None)
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    refreshed = []
+    fake_sd = types.SimpleNamespace(
+        InputStream=InputStream,
+        query_devices=lambda *args: ({"name": "fake mic", "max_input_channels": 1}
+                                     if args else
+                                     [{"name": "fake mic", "max_input_channels": 1}]),
+        default=types.SimpleNamespace(device=[0, 0]),
+        PortAudioError=RuntimeError,
+        _terminate=lambda: refreshed.append("t"),
+        _initialize=lambda: refreshed.append("i"),
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+    monkeypatch.setattr(rt, "MIC_STALL_S", 0.2)
+
+    stop = threading.Event()
+    chunks = rt.mic_chunks(stop_event=stop)
+    first = next(chunks)
+    second = next(chunks)  # only arrives if the dead stream was reopened
+    stop.set()
+    with pytest.raises(StopIteration):
+        next(chunks)
+
+    np.testing.assert_allclose(first, 0.25)
+    np.testing.assert_allclose(second, 0.5)
+    assert len(opens) == 2
+    assert refreshed == ["t", "i"]
+    err = capsys.readouterr().err
+    assert "no audio from the microphone" in err
+    assert "microphone reopened" in err
+
+
 def test_speaker_capture_failure_is_reported_with_endpoint_context(monkeypatch):
     @contextmanager
     def fake_com_scope():
@@ -500,6 +552,40 @@ def test_mix_speaker_failure_falls_back_once_to_mic_only(
 
     assert [float(chunk[0]) for chunk in rt.mix_chunks()] == [0.25, 0.5]
     assert capsys.readouterr().err.count("loopback lost") == 1
+
+
+def test_mix_speaker_failure_is_retried_and_resumes(
+        monkeypatch, capsys, fake_mix_backend):
+    """A lost loopback (device switched, call app restarted) is retried, so
+    the other side's voice comes back without restarting hayamimi."""
+    base = time.perf_counter_ns()
+    later = base + 1_000_000_000  # far outside the sync window of `base`
+    recovered = threading.Event()
+    calls = []
+
+    def fake_mic_chunks(*, stop_event, device_name, _timestamped):
+        yield _packet(base, 0.25)
+        assert recovered.wait(2.0)
+        time.sleep(0.05)  # let the recovered speaker enqueue its packet
+        yield _packet(later, 0.25)
+
+    def flaky_speaker_chunks(*, stop_event, device_name, _timestamped):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("loopback lost")
+        recovered.set()
+        yield _packet(later, 0.5)
+        stop_event.wait(2.0)
+
+    monkeypatch.setattr(rt, "SPEAKER_RETRY_S", 0.01)
+    monkeypatch.setattr(rt, "mic_chunks", fake_mic_chunks)
+    monkeypatch.setattr(rt, "speaker_chunks", flaky_speaker_chunks)
+
+    assert [float(chunk[0]) for chunk in rt.mix_chunks()] == [0.25, 0.75]
+    err = capsys.readouterr().err
+    assert err.count("loopback lost") == 1
+    assert "speaker loopback capture resumed" in err
+    assert len(calls) == 2
 
 
 def test_mix_microphone_failure_is_fatal_and_stops_speaker(monkeypatch, fake_mix_backend):

@@ -340,6 +340,9 @@ def wav_chunks(samples: np.ndarray, sample_rate: int, realtime: bool):
 
 
 MIC_QUEUE_TIMEOUT_S = 0.1  # how often the generator wakes up to check stop_event
+MIC_STALL_S = 5.0  # no mic callback this long = dead stream (unplugged/switched): reopen it
+MIC_REOPEN_RETRY_S = 2.0  # wait between failed reopen attempts
+SPEAKER_RETRY_S = 2.0  # mix: wait before retrying a failed speaker loopback capture
 LOOPBACK_BLOCK_SIZE = WINDOW_SIZE * 4  # SoundCard recommends > record(numframes)
 MIX_QUEUE_MAXLEN = 64  # ~2.0s, bounded symmetrically for both hardware clocks
 CAPTURE_CHUNK_NS = int(WINDOW_SIZE / SAMPLE_RATE * 1_000_000_000)
@@ -478,6 +481,8 @@ def mic_chunks(stop_event: "threading.Event | None" = None,
     q: "queue.Queue[np.ndarray | _CapturedChunk]" = queue.Queue()
 
     last_end_ns = None
+    opened = False    # a stream has worked at least once
+    reopened = False  # we are past the first stream (stalled/failed once)
 
     def callback(indata, frames, time_info, status):
         nonlocal last_end_ns
@@ -492,22 +497,93 @@ def mic_chunks(stop_event: "threading.Event | None" = None,
             item = samples
         q.put(item)
 
+    def _stopped() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    def _pause(seconds: float) -> bool:
+        """Sleep, waking early on stop; True when a stop was requested."""
+        if stop_event is None:
+            time.sleep(seconds)
+            return False
+        return stop_event.wait(seconds)
+
+    # A live InputStream calls back every ~32ms even when the mic is muted
+    # (silence is still audio).  If the callbacks simply stop -- headset
+    # unplugged, Bluetooth dropped, the Windows default device switched --
+    # PortAudio raises nothing and the old loop waited forever, which froze
+    # captions with no message (mix is paced by the mic, so speaker audio
+    # froze too).  Treat MIC_STALL_S without a callback as a dead stream:
+    # say so on stderr and reopen it, re-resolving the device.
+    while True:
+        try:
+            with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                                 blocksize=WINDOW_SIZE, device=device, callback=callback):
+                if reopened:
+                    print("[mic] microphone reopened; captions resume", file=sys.stderr)
+                opened = True
+                last_packet = time.monotonic()
+                while not _stopped():
+                    try:
+                        item = q.get(timeout=MIC_QUEUE_TIMEOUT_S)
+                    except queue.Empty:
+                        if time.monotonic() - last_packet >= MIC_STALL_S:
+                            break
+                        continue
+                    last_packet = time.monotonic()
+                    yield item
+                else:
+                    return
+            print(f"[mic] no audio from the microphone for {MIC_STALL_S:.0f}s "
+                  f"(device unplugged or switched?); reopening it", file=sys.stderr)
+        except sd.PortAudioError as exc:
+            if not opened:
+                # Never got a working stream: keep the actionable message.
+                raise _mic_open_error(sd, device, exc) from exc
+            print(f"[mic] the microphone stream failed ({exc}); retrying in "
+                  f"{MIC_REOPEN_RETRY_S:.0f}s", file=sys.stderr)
+            if _pause(MIC_REOPEN_RETRY_S):
+                return
+        reopened = True
+        if _stopped():
+            return
+        _refresh_portaudio_devices(sd)
+        try:
+            device = _resolve_mic_device(device_name)
+        except RuntimeError as exc:
+            print(f"[mic] no microphone to reopen yet ({exc}); retrying in "
+                  f"{MIC_REOPEN_RETRY_S:.0f}s", file=sys.stderr)
+            if _pause(MIC_REOPEN_RETRY_S):
+                return
+
+
+def _refresh_portaudio_devices(sd) -> None:
+    """Make PortAudio re-scan devices so a newly plugged/default mic is seen.
+
+    sounddevice caches PortAudio's device list from its first import; the
+    private _terminate/_initialize pair is the documented-in-source way to
+    refresh it.  Best effort: if this sounddevice build lacks them (or the
+    re-init fails) the old list is reused and the reopen is still tried.
+    """
+    terminate = getattr(sd, "_terminate", None)
+    initialize = getattr(sd, "_initialize", None)
+    if terminate is None or initialize is None:
+        return
     try:
-        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                             blocksize=WINDOW_SIZE, device=device, callback=callback):
-            while stop_event is None or not stop_event.is_set():
-                try:
-                    yield q.get(timeout=MIC_QUEUE_TIMEOUT_S)
-                except queue.Empty:
-                    continue
-    except sd.PortAudioError as exc:
-        raise RuntimeError(
+        terminate()
+        initialize()
+    except Exception as exc:  # noqa: BLE001 -- best effort, logged
+        print(f"[mic] couldn't refresh the audio device list ({exc})", file=sys.stderr)
+
+
+def _mic_open_error(sd, device, exc) -> RuntimeError:
+    """The actionable first-open failure message (unchanged wording)."""
+    return RuntimeError(
             f"couldn't open microphone [{device}] {sd.query_devices(device)['name']!r} "
             f"({exc}). Over Remote Desktop, Windows blocks opening the remote machine's "
             f"own physical mic across the session -- enable microphone redirection instead "
             f"(mstsc: Show Options > Local Resources > Remote audio > Recording > Record "
             f"from this computer). See --list-audio-devices, or pass --mic-device NAME to "
-            f"pick a different device.") from exc
+            f"pick a different device.")
 
 
 def _resolve_loopback_speaker(name: "str | None" = None):
@@ -786,7 +862,9 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
     clock paces output. Both queues use the same bounded, drop-oldest policy,
     so a slow ASR consumer resumes near live time without pairing different
     moments. A speaker chunk outside a small synchronization window is
-    silence. A dead mic is fatal; a dead speaker side falls back to mic-only.
+    silence. A dead mic is fatal (a silently stalled mic is reopened inside
+    mic_chunks()); a dead speaker side falls back to mic-only and is retried
+    every SPEAKER_RETRY_S until it comes back.
     """
     if stop_event is not None and stop_event.is_set():
         return
@@ -833,10 +911,21 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
         try:
             if soundcard_preload_error is not None:
                 raise soundcard_preload_error
-            kwargs = {"stop_event": capture_stop, "device_name": speaker_device_name,
-                      "_timestamped": True}
-            for packet in speaker_chunks(**kwargs):
-                _put_latest(spk_q, packet)
+            while True:  # speaker_chunks() itself returns once capture_stop is set
+                kwargs = {"stop_event": capture_stop, "device_name": speaker_device_name,
+                          "_timestamped": True}
+                try:
+                    for packet in speaker_chunks(**kwargs):
+                        _put_latest(spk_q, packet)
+                    return  # only ends normally when capture_stop is set
+                except Exception as exc:
+                    spk_fatal.put(exc)
+                # The output device often comes back (headset reconnected,
+                # default device switched, the call app restarted): keep
+                # retrying instead of staying mic-only for the rest of the
+                # meeting.  Mic audio keeps flowing meanwhile.
+                if capture_stop.wait(SPEAKER_RETRY_S):
+                    return
         except Exception as exc:
             spk_fatal.put(exc)
         finally:
@@ -895,6 +984,12 @@ def mix_chunks(stop_event: "threading.Event | None" = None,
                 spk_q, pending_speaker, spk_done, target_ns)
 
             _report_speaker_failure()
+            if spk_packet is not None and speaker_error_reported:
+                # A retry in _drain_speaker got the loopback back.  Forget
+                # the failed attempts so a later loss is reported again.
+                _drain_available(spk_fatal, deque())
+                speaker_error_reported = False
+                print("[mix] speaker loopback capture resumed", file=sys.stderr)
             mic_chunk = mic_packet.samples
             if (spk_packet is not None and
                     len(spk_packet.samples) == len(mic_chunk)):
