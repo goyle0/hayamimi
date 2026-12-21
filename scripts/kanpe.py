@@ -34,8 +34,9 @@ HOST = "127.0.0.1"
 PORT = 8834
 MAX_LINES = 40
 MAX_CHARS = 1500
-QUIET_SEC = 2.0
-MIN_GAP_SEC = 8.0
+QUIET_SEC = 0.7      # ask this long after the last caption line
+MIN_GAP_SEC = 3.0    # ...but not more often than this
+PARTIAL_INTERVAL_SEC = 0.12  # at most one "kanpe_partial" event per this long
 RESTART_EVERY = 30
 PROMPT_FILE = Path(__file__).with_name("kanpe_prompt.txt")
 SELF_LABEL = "自分"  # realtime_transcribe's --input mix label for the mic side
@@ -140,21 +141,46 @@ class Trigger:
 
 
 # ---------------------------------------------------------------- claude
+# --effort low: first character after ~1.8 s against 2.4-3.2 s at the default
+# effort, whole hint after ~3 s against ~4.4 s (real haiku, 3 runs each, with
+# the hint's shape and content judged the same on 2 pairs; 2026-12-21).
+EFFORT = "low"
+# A new claude process is slow to answer its first message (2.8 s idle, up to
+# 15 s while the speech recognizer keeps the CPU busy); after one throw-away
+# message the next real one took 1.6 s.  So a process is warmed up with this
+# message before it is used, and its answer is never shown anywhere.
+WARMUP_TEXT = "直近の字幕:\n相手: こんにちは"
+
+
 def default_command(prompt_file: Path) -> list[str] | None:
     exe = shutil.which("claude")
     if not exe:
         return None
     return [
-        exe, "-p", "--model", "haiku", "--no-session-persistence",
+        exe, "-p", "--model", "haiku", "--effort", EFFORT, "--no-session-persistence",
         # absolute: claude runs in a temp folder, not in the repo
         "--strict-mcp-config", "--system-prompt-file", str(Path(prompt_file).resolve()),
         "--input-format", "stream-json", "--output-format", "stream-json",
-        "--verbose",
+        "--verbose", "--include-partial-messages",
     ]
 
 
+class _Gone(RuntimeError):
+    """The claude process timed out or ended (it has been shut down)."""
+
+
 class ClaudeWorker:
-    """One long-lived claude process; restarted every RESTART_EVERY asks."""
+    """One long-lived claude process that answers; a spare takes over later.
+
+    The conversation grows with every ask, so after ``restart_every`` asks the
+    process is replaced.  The replacement is started on a background thread
+    and warmed up with a throw-away message first; asks keep going to the
+    current process until the spare has answered, and the next ask after that
+    switches over.  If the spare fails it is dropped and the next ``warm()``
+    tries again.  At ``2 * restart_every`` asks the switch is made on the spot
+    (the conversation must not grow without limit).  A process is only ever
+    read by one thread at a time.
+    """
 
     def __init__(self, command: list[str] | None, restart_every: int = RESTART_EVERY,
                  timeout: float = 60.0, cwd: str | None = None):
@@ -163,29 +189,36 @@ class ClaudeWorker:
         self.timeout = timeout
         self.cwd = cwd
         self.proc: subprocess.Popen | None = None
-        self.asks = 0
-        self.starts = 0
         self.out: queue.Queue = queue.Queue()
+        self.asks = 0
+        self.starts = 0  # processes started (current + spares)
+        self.spare: tuple[subprocess.Popen, queue.Queue] | None = None  # warmed up, waiting
+        self._lock = threading.RLock()
+        self._gen = 0  # bumped by stop(): background work from before it is discarded
+        self._prime_thread: threading.Thread | None = None  # warms up self.proc
+        self._spare_thread: threading.Thread | None = None  # prepares self.spare
+        self._spare_proc: subprocess.Popen | None = None    # the spare while it warms up
+        self._retire_thread: threading.Thread | None = None  # shuts a replaced process down
 
-    def _start(self) -> None:
-        self.stop()
-        self.out = queue.Queue()
-        if self.cwd is None:
-            # An empty folder, so claude does not pick up this repo's
-            # CLAUDE.md or project settings.
-            self.cwd = tempfile.mkdtemp(prefix="hayamimi-kanpe-")
+    # ---- processes
+    def _spawn(self) -> tuple[subprocess.Popen, queue.Queue]:
+        with self._lock:
+            if self.cwd is None:
+                # An empty folder, so claude does not pick up this repo's
+                # CLAUDE.md or project settings.
+                self.cwd = tempfile.mkdtemp(prefix="hayamimi-kanpe-")
+            cwd = self.cwd
         try:
-            self.proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-                errors="replace", bufsize=1, cwd=self.cwd,
+                errors="replace", bufsize=1, cwd=cwd,
             )
         except OSError as e:
-            self.proc = None
             raise RuntimeError(f"claude を起動できませんでした: {e}") from e
-        self.starts += 1
-        self.asks = 0
-        proc, out = self.proc, self.out
+        with self._lock:
+            self.starts += 1
+        out: queue.Queue = queue.Queue()
 
         def pump() -> None:
             for line in proc.stdout:
@@ -193,69 +226,245 @@ class ClaudeWorker:
             out.put(None)
 
         threading.Thread(target=pump, daemon=True).start()
+        return proc, out
 
-    def warm(self) -> None:
-        """Start claude ahead of the first ask (no message is sent).
-
-        The first ask on a fresh process measured ~16 s against ~2-3 s
-        afterwards; starting early hides most of that.
-        """
-        if self.command and (self.proc is None or self.proc.poll() is not None
-                             or self.asks >= self.restart_every):
-            self._start()
-
-    def stop(self) -> None:
-        if self.proc and self.proc.poll() is None:
+    @staticmethod
+    def _shut(proc: subprocess.Popen | None) -> None:
+        """Close claude's input and, if it does not end by itself, kill it."""
+        if proc is None:
+            return
+        if proc.poll() is None:
             try:
-                self.proc.stdin.close()
+                proc.stdin.close()
             except OSError:
                 pass
             try:
-                self.proc.wait(timeout=3)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-        self.proc = None
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
 
-    def ask(self, text: str) -> str:
-        """Return the hint text; raise RuntimeError with a readable message."""
-        if not self.command:
-            raise RuntimeError("claude が見つかりません（Claude Code の CLI を入れてサインインしてください）")
-        if self.proc is None or self.proc.poll() is not None or self.asks >= self.restart_every:
-            self._start()
+    def _retire(self, proc: subprocess.Popen | None) -> None:
+        """Shut a replaced process down off the asking thread.
+
+        claude can take a second to end after its input is closed; the ask
+        that switches to the new process must not wait for that.
+        """
+        if proc is None or proc.poll() is not None:
+            return
+        t = threading.Thread(target=self._shut, args=(proc,), daemon=True)
+        self._retire_thread = t
+        t.start()
+
+    @staticmethod
+    def _send(proc: subprocess.Popen, text: str) -> None:
         msg = {"type": "user", "message": {"role": "user", "content": text}}
         try:
-            self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-            self.proc.stdin.flush()
+            proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
         except OSError as e:
-            self.stop()
             raise RuntimeError(f"claude に渡せませんでした: {e}") from e
-        self.asks += 1
+
+    def _alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _start(self) -> None:
+        """Replace the current process with a new one, on the spot."""
+        with self._lock:
+            old = self.proc
+            self.proc, self.out = self._spawn()
+            self.asks = 0
+        self._retire(old)
+
+    def _swap_in_spare(self) -> None:
+        with self._lock:
+            old = self.proc
+            self.proc, self.out = self.spare
+            self.spare = None
+            self.asks = 0
+        self._retire(old)
+
+    # ---- warming up
+    def _warm_up(self, proc: subprocess.Popen, out: queue.Queue) -> None:
+        """Send the throw-away message and read its answer (shown nowhere)."""
+        self._send(proc, WARMUP_TEXT)
+        self._wait_result(proc, out, None)
+
+    def _prime_current(self, proc: subprocess.Popen, out: queue.Queue) -> None:
+        try:
+            self._warm_up(proc, out)
+        except RuntimeError:
+            self._shut(proc)  # the next ask sees a dead process and starts a new one
+
+    def _prepare_spare(self, gen: int) -> None:
+        proc = None
+        try:
+            proc, out = self._spawn()
+            with self._lock:
+                if gen != self._gen:
+                    raise RuntimeError("stopped")
+                self._spare_proc = proc
+            self._warm_up(proc, out)
+        except RuntimeError:
+            self._shut(proc)
+            with self._lock:
+                if self._spare_proc is proc:
+                    self._spare_proc = None
+            return
+        with self._lock:
+            if self._spare_proc is proc:
+                self._spare_proc = None
+            if gen == self._gen and self.spare is None:
+                self.spare = (proc, out)
+                return
+        self._shut(proc)
+
+    def warm(self) -> None:
+        """Get ready ahead of the next ask (no real message is sent).
+
+        No live process: start one and warm it up in the background.  Time
+        to replace it (``restart_every`` asks): prepare the spare in the
+        background.  Call it again after a failed spare to try again.
+        """
+        if not self.command:
+            return
+        with self._lock:
+            if not self._alive():
+                if self.spare is not None:
+                    self._swap_in_spare()
+                else:
+                    self._start()
+                    t = threading.Thread(target=self._prime_current,
+                                         args=(self.proc, self.out), daemon=True)
+                    self._prime_thread = t
+                    t.start()
+            elif (self.asks >= self.restart_every and self.spare is None
+                  and not (self._spare_thread and self._spare_thread.is_alive())):
+                t = threading.Thread(target=self._prepare_spare, args=(self._gen,),
+                                     daemon=True)
+                self._spare_thread = t
+                t.start()
+
+    def wait_background(self, timeout: float = 60.0) -> None:
+        """Wait for a running warm-up (current or spare) and for a replaced
+        process to have ended."""
+        for t in (self._prime_thread, self._spare_thread, self._retire_thread):
+            if t is not None:
+                t.join(timeout)
+
+    def stop(self) -> None:
+        """Stop the current process, the spare and a spare still warming up."""
+        with self._lock:
+            self._gen += 1
+            procs = [self.proc, self._spare_proc, self.spare[0] if self.spare else None]
+            self.proc = None
+            self.spare = None
+            self._spare_proc = None
+        for p in procs:
+            self._shut(p)
+        if self._retire_thread is not None:
+            self._retire_thread.join(timeout=7)  # a replaced process on its way out
+
+    # ---- asking
+    def _wait_result(self, proc: subprocess.Popen, out: queue.Queue, on_partial) -> str:
         deadline = time.monotonic() + self.timeout
+        so_far = ""
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                self.stop()
-                raise RuntimeError("claude の返事が時間内に来ませんでした")
+                self._shut(proc)
+                raise _Gone("claude の返事が時間内に来ませんでした")
             try:
-                line = self.out.get(timeout=left)
+                line = out.get(timeout=left)
             except queue.Empty:
                 continue
             if line is None:
-                self.stop()
-                raise RuntimeError("claude が止まりました")
+                self._shut(proc)
+                raise _Gone("claude が止まりました")
             try:
                 obj = json.loads(line)
             except ValueError:
                 continue
-            if obj.get("type") == "result":
+            if obj.get("type") == "stream_event":
+                so_far = self._stream_text(obj, so_far, on_partial)
+            elif obj.get("type") == "result":
                 if obj.get("is_error"):
                     raise RuntimeError(f"claude がエラーを返しました: {obj.get('result', '')}")
                 return str(obj.get("result", "")).strip()
 
+    @staticmethod
+    def _stream_text(obj: dict, so_far: str, on_partial) -> str:
+        """Fold one ``stream_event`` line into the text written so far."""
+        if obj.get("parent_tool_use_id"):
+            return so_far  # a sub-agent's text is not our answer
+        ev = obj.get("event")
+        if not isinstance(ev, dict):
+            return so_far
+        if ev.get("type") == "message_start":
+            return ""
+        delta = ev.get("delta")
+        if ev.get("type") == "content_block_delta" and isinstance(delta, dict) \
+                and delta.get("type") == "text_delta" and delta.get("text"):
+            so_far += str(delta["text"])
+            if on_partial:
+                on_partial(so_far)
+        return so_far
+
+    def ask(self, text: str, on_partial=None) -> str:
+        """Return the hint text; raise RuntimeError with a readable message.
+
+        With ``--include-partial-messages`` claude prints ``stream_event``
+        lines while it writes.  ``on_partial(text_so_far)`` is called for
+        every new piece of the answer (the whole text so far, not just the
+        piece); the final text still comes from the ``result`` line.
+        """
+        if not self.command:
+            raise RuntimeError("claude が見つかりません（Claude Code の CLI を入れてサインインしてください）")
+        # The current process may still be answering its warm-up message:
+        # wait, so that nobody else reads its output meanwhile.
+        if self._prime_thread is not None:
+            self._prime_thread.join()
+        if not self._alive() and self._spare_thread is not None:
+            self._spare_thread.join()  # a spare on its way is better than a cold start
+        with self._lock:
+            if self.spare is not None:
+                self._swap_in_spare()
+            elif not self._alive() or self.asks >= 2 * self.restart_every:
+                self._start()  # no spare came in time (or the current one died)
+            proc, out = self.proc, self.out
+        try:
+            self._send(proc, text)
+        except RuntimeError:
+            self._drop(proc)
+            raise
+        self.asks += 1
+        try:
+            return self._wait_result(proc, out, on_partial)
+        except _Gone:
+            self._drop(proc)
+            raise
+
+    def _drop(self, proc: subprocess.Popen) -> None:
+        """Forget ``proc`` (it is dead or unusable); the next ask starts anew."""
+        self._shut(proc)
+        with self._lock:
+            if self.proc is proc:
+                self.proc = None
+
 
 # ---------------------------------------------------------------- hub
 class Hub:
-    """Fan-out of kanpe events to SSE clients, plus the latest state."""
+    """Fan-out of kanpe events to SSE clients, plus the latest state.
+
+    Only the confirmed ``kanpe`` hint and the ``status`` are kept for a
+    screen that connects later.  ``kanpe_partial`` (the answer while it is
+    still being written) and ``kanpe_abort`` are sent to the screens that
+    are connected now and never replayed, so a half-written hint can not
+    show up on a screen opened afterwards.
+    """
 
     def __init__(self):
         self.clients: list[queue.Queue] = []
@@ -304,6 +513,8 @@ class KanpeApp:
         self.manual = threading.Event()
         self.stopping = threading.Event()
         self.busy = False
+        self.mono = time.monotonic  # clock for the partial thinning (tests replace it)
+        self.partial_interval = PARTIAL_INTERVAL_SEC
 
     def handle_caption(self, event: dict) -> None:
         if event.get("type") == "final":
@@ -340,14 +551,34 @@ class KanpeApp:
             return
         self.busy = True
         self.hub.publish(status("thinking", "カンペを作っています"))
-        started = time.monotonic()
+        started = self.mono()
+        first_at: list[float] = []   # when the first piece of text arrived
+        last_sent: list[float] = []  # when the last kanpe_partial was sent
+
+        def on_partial(text_so_far: str) -> None:
+            now = self.mono()
+            if not first_at:
+                first_at.append(now)
+            if last_sent and now - last_sent[0] < self.partial_interval:
+                return  # too soon; the next piece (or the final) carries it
+            last_sent[:] = [now]
+            self.hub.publish({"type": "kanpe_partial", "text": text_so_far,
+                              "at": time.time()})
+
         try:
-            hint = self.worker.ask("直近の字幕:\n" + text)
-            self.hub.publish({"type": "kanpe", "text": hint, "at": time.time(),
-                              "sec": round(time.monotonic() - started, 1)})
+            hint = self.worker.ask("直近の字幕:\n" + text, on_partial=on_partial)
+            done = self.mono()
+            self.hub.publish({
+                "type": "kanpe", "text": hint, "at": time.time(),
+                "sec": round(done - started, 1),
+                # seconds until the first character showed up (None: it never streamed)
+                "first_sec": round(first_at[0] - started, 1) if first_at else None,
+            })
             self.hub.publish(status("ready", "待機中"))
             self.worker.warm()  # restart now (not on the next ask) when due
         except RuntimeError as e:
+            if last_sent:  # screens are showing a half-written hint: take it back
+                self.hub.publish({"type": "kanpe_abort", "at": time.time()})
             self.hub.publish(status("error", str(e)))
         finally:
             self.busy = False
