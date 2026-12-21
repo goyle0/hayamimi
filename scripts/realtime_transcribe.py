@@ -347,10 +347,15 @@ LOOPBACK_BLOCK_SIZE = WINDOW_SIZE * 4  # SoundCard recommends > record(numframes
 MIX_QUEUE_MAXLEN = 64  # ~2.0s, bounded symmetrically for both hardware clocks
 CAPTURE_CHUNK_NS = int(WINDOW_SIZE / SAMPLE_RATE * 1_000_000_000)
 MIX_SYNC_TOLERANCE_NS = int(1.5 * CAPTURE_CHUNK_NS)
-# The speaker capture stamps packets with max(now, previous + one window), so a
-# stall of its thread makes SoundCard return the missed time as a burst and the
-# stamps run ahead of the wall clock (never to come back by themselves).  Drop
-# bursts that put the stamp more than this ahead and resume from "now".
+# The speaker capture stamps packets with max(now, previous + one window), so
+# whenever SoundCard hands out more audio than time has passed (a stall of its
+# thread returned as a burst, see _skip_stall_zero_fill) the stamps run ahead
+# of the wall clock, never to come back by themselves.
+# A little ahead: give the time back by leaving out silent windows only, so
+# the other side's speech stays whole.
+SPEAKER_TRIM_LEAD_NS = 2 * CAPTURE_CHUNK_NS
+SPEAKER_TRIM_LOG_EVERY = 200  # one stderr line per ~6.4s of left-out silence
+# Far ahead (no silence came in time): drop the burst and resume from "now".
 SPEAKER_MAX_LEAD_NS = 8 * CAPTURE_CHUNK_NS
 # mix: this many mic windows (~1s) in a row without a speaker match, while
 # speaker packets keep arriving, means the two clocks drifted apart: re-align.
@@ -699,6 +704,32 @@ def _downmix_loopback(block) -> np.ndarray:
     return np.ascontiguousarray(frames.mean(axis=1, dtype=np.float32))
 
 
+def _skip_stall_zero_fill(rec) -> None:
+    """Keep SoundCard from counting a stall of our own thread as silence.
+
+    SoundCard 0.4.6 returns the time it waited without packets as zeros.  When
+    the capture thread itself was held up, the packets of that time are still
+    queued behind those zeros, so the stream gets the stall twice -- as zeros
+    in the middle of the speech and as audio -- and runs ahead of the wall
+    clock.  Zeros that turn out to have packets waiting are left out.
+    """
+    try:
+        record_chunk = rec._record_chunk
+        rec._idle_start_time, rec._capture_available_frames
+    except AttributeError:
+        return  # not SoundCard 0.4.6's recorder: keep its behaviour
+
+    def record_chunk_without_stall_zeros():
+        chunk = record_chunk()
+        # Only the zero-fill path leaves _idle_start_time set.
+        while (rec._idle_start_time is not None and
+               rec._capture_available_frames() > 0):
+            chunk = record_chunk()
+        return chunk
+
+    rec._record_chunk = record_chunk_without_stall_zeros
+
+
 def speaker_chunks(stop_event: "threading.Event | None" = None,
                     device_name: "str | None" = None,
                     _timestamped: bool = False):
@@ -755,16 +786,18 @@ def speaker_chunks(stop_event: "threading.Event | None" = None,
                         samplerate=SAMPLE_RATE,
                         channels=record_channels,
                         blocksize=LOOPBACK_BLOCK_SIZE) as rec:
+                    _skip_stall_zero_fill(rec)
                     skipping = False
                     dropped = 0
+                    trimmed = 0
                     while not capture_stop.is_set():
                         samples = _downmix_loopback(
                             rec.record(numframes=WINDOW_SIZE))
                         if _timestamped:
                             now_ns = time.perf_counter_ns()
-                            if (not skipping and last_end_ns is not None and
-                                    last_end_ns + CAPTURE_CHUNK_NS - now_ns
-                                    > SPEAKER_MAX_LEAD_NS):
+                            lead_ns = (0 if last_end_ns is None else
+                                       last_end_ns + CAPTURE_CHUNK_NS - now_ns)
+                            if not skipping and lead_ns > SPEAKER_MAX_LEAD_NS:
                                 skipping = True
                             if skipping:
                                 if last_end_ns > now_ns:
@@ -781,6 +814,18 @@ def speaker_chunks(stop_event: "threading.Event | None" = None,
                                     f"相手の声の取り込みが遅れたので、古い音 {dropped} 個を"
                                     "捨てて取り直しました")
                                 dropped = 0
+                            elif (lead_ns > SPEAKER_TRIM_LEAD_NS and
+                                  SourceActivity._rms(samples)
+                                  < SOURCE_SPK_ACTIVE_RMS):
+                                # Ahead of the wall clock: leaving out a
+                                # silent window gives the time back without
+                                # cutting into the other side's speech.
+                                trimmed += 1
+                                if trimmed % SPEAKER_TRIM_LOG_EVERY == 0:
+                                    print(f"[mix] left out {trimmed} silent speaker "
+                                          "chunks so far to stay on time",
+                                          file=sys.stderr)
+                                continue
                             last_end_ns = _next_capture_end_ns(last_end_ns)
                             item = _CapturedChunk(last_end_ns, samples)
                         else:

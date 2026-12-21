@@ -911,12 +911,10 @@ def test_mix_without_speaker_packets_is_never_realigned(
     assert "out of sync" not in capsys.readouterr().err
 
 
-def test_speaker_capture_drops_stale_burst_after_a_stall(monkeypatch, capsys):
-    """After a stall SoundCard returns the missed time as a burst of packets.
-    Their stamps must not run ahead of the wall clock by more than the lead
-    limit, and the capture must be back on the wall clock afterwards."""
-    window = rt.CAPTURE_CHUNK_NS
-    steps = [window] * 5 + [3_000_000_000] + [0] * 100 + [window] * 20
+def _scripted_speaker_capture(monkeypatch, steps, value_at):
+    """Run speaker_chunks() over a fake recorder whose record() call number
+    `index` advances the fake clock by steps[index] and returns a window
+    filled with value_at(index).  Returns (received packets, clock per call)."""
     clock = {"now": 10_000_000_000}
     now_at = []
     done = threading.Event()
@@ -948,8 +946,7 @@ def test_speaker_capture_drops_stale_burst_after_a_stall(monkeypatch, capsys):
                 done.set()
                 release.wait(5.0)
             now_at.append(clock["now"])
-            # The sample value is the call index, to find each packet's clock.
-            value = np.full(numframes, float(index), dtype=np.float32)
+            value = np.full(numframes, float(value_at(index)), dtype=np.float32)
             return np.column_stack([value, value])
 
     class Microphone:
@@ -979,6 +976,17 @@ def test_speaker_capture_drops_stale_burst_after_a_stall(monkeypatch, capsys):
     stop.set()
     release.set()
     consumer.join(timeout=5.0)
+    return received, now_at
+
+
+def test_speaker_capture_drops_stale_burst_after_a_stall(monkeypatch, capsys):
+    """After a stall SoundCard returns the missed time as a burst of packets.
+    Their stamps must not run ahead of the wall clock by more than the lead
+    limit, and the capture must be back on the wall clock afterwards."""
+    window = rt.CAPTURE_CHUNK_NS
+    steps = [window] * 5 + [3_000_000_000] + [0] * 100 + [window] * 20
+    # The sample value is the call index, to find each packet's clock.
+    received, now_at = _scripted_speaker_capture(monkeypatch, steps, lambda index: index)
 
     assert len(received) > 20
     for packet in received:
@@ -992,6 +1000,66 @@ def test_speaker_capture_drops_stale_burst_after_a_stall(monkeypatch, capsys):
     assert all(p.end_ns == now_at[int(p.samples[0])] for p in tail)
     assert len(received) < len(steps)  # some of the burst was dropped
     assert "dropped" in capsys.readouterr().err
+
+
+def test_speaker_capture_gives_a_small_lead_back_in_silence_not_speech(monkeypatch, capsys):
+    """A lead below the drop limit is worked off by leaving out silent
+    windows; every window that carries the other side's voice is kept."""
+    window = rt.CAPTURE_CHUNK_NS
+    # speech, a burst of 4 speech windows (lead 128ms), speech, silence, speech
+    steps = [window] * 5 + [0] * 4 + [window] * 2 + [window] * 6 + [window] * 5
+    quiet = set(range(11, 17))
+
+    def value_at(index):  # loud: 1 + index; quiet: far below the speech level
+        return index * 1e-5 if index in quiet else 1.0 + index
+
+    def index_of(packet):
+        value = float(packet.samples[0])
+        return int(value) - 1 if value >= 1.0 else round(value * 1e5)
+
+    guarded = []
+    real_guard = rt._skip_stall_zero_fill
+    monkeypatch.setattr(rt, "_skip_stall_zero_fill",
+                        lambda rec: (guarded.append(rec), real_guard(rec)))
+    received, now_at = _scripted_speaker_capture(monkeypatch, steps, value_at)
+
+    assert len(guarded) == 1  # the recorder is guarded against stall zeros
+    got = [index_of(p) for p in received if index_of(p) < len(steps)]
+    assert [i for i in got if i not in quiet] == \
+        [i for i in range(len(steps)) if i not in quiet]  # no speech lost
+    assert [i for i in got if i in quiet] == [13, 14, 15, 16]  # 2 x 32ms given back
+    last = received[got.index(len(steps) - 1)]
+    assert last.end_ns - now_at[len(steps) - 1] <= rt.SPEAKER_TRIM_LEAD_NS
+    assert "dropped" not in capsys.readouterr().err
+
+
+def test_stall_zero_fill_is_left_out_only_when_packets_wait():
+    """SoundCard's zeros for a stall of our own thread come back with the real
+    packets already queued: those zeros go, zeros of true silence stay."""
+    zeros = np.zeros(8, dtype=np.float32)
+    real = np.ones(8, dtype=np.float32)
+
+    class Recorder:
+        _idle_start_time = None
+        available = 0
+        script = [("zero-fill", zeros, 4), ("packet", real, 0), ("zero-fill", zeros, 0)]
+
+        def _capture_available_frames(self):
+            return self.available
+
+        def _record_chunk(self):
+            kind, chunk, self.available = self.script.pop(0)
+            self._idle_start_time = 123 if kind == "zero-fill" else None
+            return chunk
+
+    rec = Recorder()
+    rt._skip_stall_zero_fill(rec)
+    assert rec._record_chunk() is real   # the stall's zeros were left out
+    assert rec._record_chunk() is zeros  # nothing queued behind: real silence
+
+    other = types.SimpleNamespace(record=lambda numframes: None)
+    rt._skip_stall_zero_fill(other)      # not SoundCard 0.4.6: left alone
+    assert not hasattr(other, "_record_chunk")
 
 
 @pytest.mark.parametrize("transcript, log, no_log, expected", [
