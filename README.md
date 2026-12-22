@@ -244,7 +244,7 @@ All flags are on `scripts/realtime_transcribe.py`:
 | `--no-realtime` | off | with `--wav`, don't sleep between chunks (fast batch processing) |
 | `--input {mic,wav,ws,speaker,mix}` | mix on Windows (mic + speaker), mic elsewhere; wav if `--wav` | audio source; `ws` accepts audio over the network (see below); `speaker` transcribes the PC's audio output (WASAPI loopback, Windows only); `mix` sums mic + speaker into one stream |
 | `--mic-device NAME` | system default input | substring match for the input device `--input mic`/`mix` captures from; see `--list-audio-devices` |
-| `--speaker-device NAME` | system default output | substring match for the output device `--input speaker`/`mix` loops back from; see `--list-audio-devices` |
+| `--speaker-device NAME` | system default output (followed when it changes, e.g. headphones plugged in) | substring match for the output device `--input speaker`/`mix` loops back from; see `--list-audio-devices` |
 | `--list-audio-devices` | off | print available audio devices and exit |
 | `--ws-host HOST` | `127.0.0.1` | bind host for `--input ws`'s `/ingest` endpoint; pass `0.0.0.0` to accept LAN clients |
 | `--ws-port PORT` | 8766 | port for `--input ws`'s `/ingest` endpoint |

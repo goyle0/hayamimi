@@ -343,6 +343,7 @@ MIC_QUEUE_TIMEOUT_S = 0.1  # how often the generator wakes up to check stop_even
 MIC_STALL_S = 5.0  # no mic callback this long = dead stream (unplugged/switched): reopen it
 MIC_REOPEN_RETRY_S = 2.0  # wait between failed reopen attempts
 SPEAKER_RETRY_S = 2.0  # mix: wait before retrying a failed speaker loopback capture
+SPEAKER_FOLLOW_NS = 1_000_000_000  # how often to check that the default output is still ours
 LOOPBACK_BLOCK_SIZE = WINDOW_SIZE * 4  # SoundCard recommends > record(numframes)
 MIX_QUEUE_MAXLEN = 64  # ~2.0s, bounded symmetrically for both hardware clocks
 CAPTURE_CHUNK_NS = int(WINDOW_SIZE / SAMPLE_RATE * 1_000_000_000)
@@ -655,6 +656,19 @@ def _import_soundcard():
     return sc
 
 
+def _default_output_moved(current_id) -> bool:
+    """True once Windows' default output is another device than `current_id`.
+
+    Loopback of a device nothing plays to any more is not an error, just
+    endless silence: plugging in headphones after the start moves the call
+    there while the old endpoint stays open, so this has to be asked for.
+    """
+    try:
+        return _resolve_loopback_speaker().id != current_id
+    except Exception:
+        return False  # no default for a moment (mid-switch): ask again later
+
+
 @contextmanager
 def _windows_com_initialized(ole32=None):
     """Initialize COM for the calling capture thread, then balance it.
@@ -754,6 +768,9 @@ def speaker_chunks(stop_event: "threading.Event | None" = None,
     threaded off. mic_chunks() never had this problem because
     sounddevice's InputStream callback already runs on PortAudio's own
     thread, independent of whatever the consumer is doing.
+
+    Without `device_name` the capture follows the system default output: when
+    it moves (headphones plugged in or out), the new device is captured.
     """
     if stop_event is not None and stop_event.is_set():
         return
@@ -778,59 +795,74 @@ def speaker_chunks(stop_event: "threading.Event | None" = None,
             with _windows_com_initialized():
                 # Resolve and use every COM-backed object in this apartment;
                 # only plain arrays/strings/exceptions cross the thread edge.
-                speaker = _resolve_loopback_speaker(device_name)
-                label = speaker.name
-                loopback_mic = sc.get_microphone(id=speaker.id, include_loopback=True)
-                record_channels = max(2, int(loopback_mic.channels))
-                with loopback_mic.recorder(
-                        samplerate=SAMPLE_RATE,
-                        channels=record_channels,
-                        blocksize=LOOPBACK_BLOCK_SIZE) as rec:
-                    _skip_stall_zero_fill(rec)
-                    skipping = False
-                    dropped = 0
-                    trimmed = 0
-                    while not capture_stop.is_set():
-                        samples = _downmix_loopback(
-                            rec.record(numframes=WINDOW_SIZE))
-                        if _timestamped:
-                            now_ns = time.perf_counter_ns()
-                            lead_ns = (0 if last_end_ns is None else
-                                       last_end_ns + CAPTURE_CHUNK_NS - now_ns)
-                            if not skipping and lead_ns > SPEAKER_MAX_LEAD_NS:
-                                skipping = True
-                            if skipping:
-                                if last_end_ns > now_ns:
-                                    # Stale zeros SoundCard filled in for the
-                                    # stalled time: drop until the clock is
-                                    # caught up instead of stamping the future.
-                                    dropped += 1
+                switched = False
+                while not capture_stop.is_set():
+                    speaker = _resolve_loopback_speaker(device_name)
+                    label = speaker.name
+                    if switched:
+                        _capture_notice(
+                            f"[speaker] default output changed; now capturing {label!r}",
+                            f"音の出力先が変わったので、「{label}」から相手の声を取り込みます")
+                    else:
+                        print(f"[speaker] capturing {label!r}", file=sys.stderr)
+                    loopback_mic = sc.get_microphone(id=speaker.id, include_loopback=True)
+                    record_channels = max(2, int(loopback_mic.channels))
+                    with loopback_mic.recorder(
+                            samplerate=SAMPLE_RATE,
+                            channels=record_channels,
+                            blocksize=LOOPBACK_BLOCK_SIZE) as rec:
+                        _skip_stall_zero_fill(rec)
+                        skipping = False
+                        dropped = 0
+                        trimmed = 0
+                        next_check_ns = time.perf_counter_ns() + SPEAKER_FOLLOW_NS
+                        while not capture_stop.is_set():
+                            if (device_name is None and
+                                    time.perf_counter_ns() >= next_check_ns):
+                                if _default_output_moved(speaker.id):
+                                    switched = True
+                                    break
+                                next_check_ns = time.perf_counter_ns() + SPEAKER_FOLLOW_NS
+                            samples = _downmix_loopback(
+                                rec.record(numframes=WINDOW_SIZE))
+                            if _timestamped:
+                                now_ns = time.perf_counter_ns()
+                                lead_ns = (0 if last_end_ns is None else
+                                           last_end_ns + CAPTURE_CHUNK_NS - now_ns)
+                                if not skipping and lead_ns > SPEAKER_MAX_LEAD_NS:
+                                    skipping = True
+                                if skipping:
+                                    if last_end_ns > now_ns:
+                                        # Stale zeros SoundCard filled in for the
+                                        # stalled time: drop until the clock is
+                                        # caught up instead of stamping the future.
+                                        dropped += 1
+                                        continue
+                                    skipping = False
+                                    last_end_ns = None
+                                    _capture_notice(
+                                        f"[mix] dropped {dropped} stale speaker chunks "
+                                        "after a stall; re-synced",
+                                        f"相手の声の取り込みが遅れたので、古い音 {dropped} 個を"
+                                        "捨てて取り直しました")
+                                    dropped = 0
+                                elif (lead_ns > SPEAKER_TRIM_LEAD_NS and
+                                      SourceActivity._rms(samples)
+                                      < SOURCE_SPK_ACTIVE_RMS):
+                                    # Ahead of the wall clock: leaving out a
+                                    # silent window gives the time back without
+                                    # cutting into the other side's speech.
+                                    trimmed += 1
+                                    if trimmed % SPEAKER_TRIM_LOG_EVERY == 0:
+                                        print(f"[mix] left out {trimmed} silent speaker "
+                                              "chunks so far to stay on time",
+                                              file=sys.stderr)
                                     continue
-                                skipping = False
-                                last_end_ns = None
-                                _capture_notice(
-                                    f"[mix] dropped {dropped} stale speaker chunks "
-                                    "after a stall; re-synced",
-                                    f"相手の声の取り込みが遅れたので、古い音 {dropped} 個を"
-                                    "捨てて取り直しました")
-                                dropped = 0
-                            elif (lead_ns > SPEAKER_TRIM_LEAD_NS and
-                                  SourceActivity._rms(samples)
-                                  < SOURCE_SPK_ACTIVE_RMS):
-                                # Ahead of the wall clock: leaving out a
-                                # silent window gives the time back without
-                                # cutting into the other side's speech.
-                                trimmed += 1
-                                if trimmed % SPEAKER_TRIM_LOG_EVERY == 0:
-                                    print(f"[mix] left out {trimmed} silent speaker "
-                                          "chunks so far to stay on time",
-                                          file=sys.stderr)
-                                continue
-                            last_end_ns = _next_capture_end_ns(last_end_ns)
-                            item = _CapturedChunk(last_end_ns, samples)
-                        else:
-                            item = samples
-                        q.put(item)
+                                last_end_ns = _next_capture_end_ns(last_end_ns)
+                                item = _CapturedChunk(last_end_ns, samples)
+                            else:
+                                item = samples
+                            q.put(item)
         except Exception as exc:
             # Do not transport the exception/traceback: its frames can retain
             # COM-backed recorder objects and later finalize them on the
@@ -2757,7 +2789,8 @@ def main():
                          "--list-audio-devices.")
     ap.add_argument("--speaker-device", default=None, metavar="NAME",
                     help="substring match for the output device --input speaker/mix "
-                         "loops back from (default: system default output device). See "
+                         "loops back from (default: the system default output device, "
+                         "followed when it changes). See "
                          "--list-audio-devices.")
     ap.add_argument("--list-audio-devices", action="store_true",
                     help="print available audio input/output devices and exit -- use to "

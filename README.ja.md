@@ -230,7 +230,7 @@ python -m venv .venv
 | `--no-realtime` | オフ | `--wav`使用時、チャンク間でスリープしない（高速バッチ処理） |
 | `--input {mic,wav,ws,speaker,mix}` | Windowsはmix（マイク+スピーカー）、それ以外はmic、`--wav`指定時はwav | 音声入力元。`ws`はネットワーク経由で音声を受け付ける（上記参照）。`speaker`はPC内部のスピーカー（システム音声出力）をWASAPIループバックで文字起こし（Windows専用）。`mix`はマイク+スピーカーを合成した1本のストリームを文字起こし |
 | `--mic-device NAME` | システムの既定入力デバイス | `--input mic`/`mix`が録音するデバイス名の部分一致指定。`--list-audio-devices`参照 |
-| `--speaker-device NAME` | システムの既定出力デバイス | `--input speaker`/`mix`がループバックするデバイス名の部分一致指定。`--list-audio-devices`参照 |
+| `--speaker-device NAME` | システムの既定出力デバイス（途中で変わったら追従。例: ヘッドフォンを挿したとき） | `--input speaker`/`mix`がループバックするデバイス名の部分一致指定。`--list-audio-devices`参照 |
 | `--list-audio-devices` | オフ | 利用可能な音声デバイス一覧を表示して終了 |
 | `--ws-host HOST` | `127.0.0.1` | `--input ws`の`/ingest`エンドポイントのバインドホスト。LANクライアントを受け付けるには`0.0.0.0`を指定 |
 | `--ws-port PORT` | 8766 | `--input ws`の`/ingest`エンドポイントのポート |

@@ -1203,3 +1203,106 @@ def test_dashboard_has_a_one_line_capture_notice_that_fades():
     # AI/engine text goes in with textContent, never innerHTML
     assert "noticeEl.textContent" in DASHBOARD_HTML
     assert "noticeEl.innerHTML" not in DASHBOARD_HTML
+
+
+def _capture_over_a_moving_default(monkeypatch, device_name, default_at):
+    """Run speaker_chunks() for 100 record() calls of 32ms (fake clock).
+    default_at(call) names the default output at that moment (None = there is
+    none).  Each device plays its own level, so the packets tell the source."""
+    levels = {"Speakers": 0.0, "Headphones": 0.5}
+    clock = {"now": 10_000_000_000, "calls": 0}
+    opened, notices = [], []
+    done, release = threading.Event(), threading.Event()
+
+    @contextmanager
+    def fake_com_scope():
+        yield
+
+    def speaker(name):
+        return types.SimpleNamespace(id="id-" + name, name=name)
+
+    def default_speaker():
+        name = default_at(clock["calls"])
+        if name is None:
+            raise RuntimeError("no default device")
+        return speaker(name)
+
+    class Recorder:
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            opened.append(self.name)
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def record(self, numframes):
+            clock["calls"] += 1
+            if clock["calls"] > 100:
+                done.set()
+                release.wait(5.0)
+            clock["now"] += rt.CAPTURE_CHUNK_NS
+            return np.full((numframes, 2), levels[self.name], dtype=np.float32)
+
+    def get_microphone(*, id, include_loopback):
+        return types.SimpleNamespace(
+            channels=2, recorder=lambda **kwargs: Recorder(id.removeprefix("id-")))
+
+    fake_sc = types.SimpleNamespace(
+        default_speaker=default_speaker, get_microphone=get_microphone,
+        all_speakers=lambda: [speaker(name) for name in levels])
+    monkeypatch.setattr(rt.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "soundcard", fake_sc)
+    monkeypatch.setattr(rt, "_windows_com_initialized", fake_com_scope)
+    monkeypatch.setattr(rt, "_capture_notice_sink", notices.append)
+    monkeypatch.setattr(rt.time, "perf_counter_ns", lambda: clock["now"])
+
+    stop = threading.Event()
+    received = []
+
+    def consume():
+        for packet in rt.speaker_chunks(stop_event=stop, device_name=device_name,
+                                        _timestamped=True):
+            received.append(packet)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    consumer.start()
+    assert done.wait(5.0)
+    time.sleep(0.3)  # let the consumer take the queued packets
+    stop.set()
+    release.set()
+    consumer.join(timeout=5.0)
+    return opened, received, notices
+
+
+def test_speaker_capture_follows_the_default_output(monkeypatch, capsys):
+    # Headphones plugged in after the start: the call moves there while the
+    # old endpoint stays open and silent.
+    opened, received, notices = _capture_over_a_moving_default(
+        monkeypatch, None, lambda call: "Speakers" if call < 20 else "Headphones")
+    assert opened == ["Speakers", "Headphones"]
+    heard = [float(packet.samples[0]) for packet in received]
+    assert heard[0] == 0.0
+    assert heard.index(0.5) <= 33  # within about a second
+    ends = [packet.end_ns for packet in received]
+    assert ends == sorted(ends)  # mix relies on it across the switch
+    assert len(notices) == 1 and "Headphones" in notices[0]["text"]
+    err = capsys.readouterr().err
+    assert "[speaker] capturing 'Speakers'" in err
+    assert "now capturing 'Headphones'" in err
+
+
+def test_speaker_capture_with_a_named_device_stays_on_it(monkeypatch):
+    opened, _, notices = _capture_over_a_moving_default(
+        monkeypatch, "speakers", lambda call: "Headphones")
+    assert opened == ["Speakers"]
+    assert notices == []
+
+
+def test_speaker_capture_survives_a_moment_without_a_default_output(monkeypatch):
+    opened, _, notices = _capture_over_a_moving_default(
+        monkeypatch, None, lambda call: None if 20 < call < 60 else "Speakers")
+    assert opened == ["Speakers"]
+    assert notices == []
