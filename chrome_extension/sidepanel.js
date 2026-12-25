@@ -252,8 +252,40 @@ tabs.refined.addEventListener("click", () => selectTab("refined"));
 $("font-up").addEventListener("click", () => changeFont(FONT_STEP));
 $("font-down").addEventListener("click", () => changeFont(-FONT_STEP));
 
+// Every line of the shown tab, in the same form for "copy" and "save".
+function shownText() {
+  return [...feeds[active].querySelectorAll(".line")].map((l) => l.dataset.copy).join("\n");
+}
+
+const TAB_NAME = { live: "字幕", refined: "清書" };
+
+// e.g. 早耳字幕_20261225-103015_字幕.txt (local time, so files sort by when they were saved)
+function saveFileName(key, d) {
+  const p = (n) => String(n).padStart(2, "0");
+  const stamp = d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-"
+    + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  return "早耳字幕_" + stamp + "_" + TAB_NAME[key] + ".txt";
+}
+
+$("save").addEventListener("click", () => {
+  const text = shownText();
+  if (!text) {
+    showToast("保存する字幕がありません");
+    return;
+  }
+  // A plain download link needs no extra permission; Chrome puts the file in
+  // its download folder (or asks where, if the user turned that on).
+  const url = URL.createObjectURL(new Blob([text + "\n"], { type: "text/plain;charset=utf-8" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = saveFileName(active, new Date());
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  showToast("保存しました（ダウンロードのフォルダ）");
+});
+
 $("copy").addEventListener("click", async () => {
-  const text = [...feeds[active].querySelectorAll(".line")].map((l) => l.dataset.copy).join("\n");
+  const text = shownText();
   if (!text) {
     showToast("コピーする字幕がありません");
     return;
